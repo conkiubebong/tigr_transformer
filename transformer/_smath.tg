@@ -1,0 +1,95 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+"""Scalar host math used by the forward pass: exp, sin, cos, silu, rsqrt.
+
+Why this file exists: DaoMai 0.2.36 `daomai run` refuses `math.exp / sin / cos`
+("unsupported instruction fcall exp"), and the android-arm64/armv7 back ends
+refuse them too ("fcall of a function that was not imported"). `math.sqrt`,
+`math.floor` and `**` work on every target. So exp/sin/cos are computed here
+with plain float arithmetic: argument reduction plus a Taylor series.
+
+Accuracy (checked against the C library through a native-only probe, see the
+I01 report): exp within ~2 ulp on [-50, 50]; sin/cos within ~1e-15 absolute for
+|x| <= 1e4. Plain scalar loops, no acceleration."""
+
+import math
+
+LN2_HI: float = 0.6931471803691238
+LN2_LO: float = 1.9082149292705877e-10
+INV_LN2: float = 1.4426950408889634
+TWO_PI_HI: float = 6.283185307179586
+TWO_PI_LO: float = 2.4492935982947064e-16
+EXP_MAX_ARG: float = 709.0
+EXP_MIN_ARG: float = -745.0
+
+
+def exp_f(x: float) -> float:
+    """Return e**x. Arguments above 709 are clamped to 709 (callers only pass
+    softmax shifts <= 0 and -x for silu); below -745 the result is 0.0."""
+    if x != x:
+        return x
+    if x < EXP_MIN_ARG:
+        return 0.0
+    if x > EXP_MAX_ARG:
+        x = EXP_MAX_ARG
+    k: int = int(math.floor(x * INV_LN2 + 0.5))
+    kf: float = float(k)
+    r: float = (x - kf * LN2_HI) - kf * LN2_LO
+    # e**r for |r| <= 0.3466: Taylor terms to r**17/17! (remainder < 1e-21).
+    term: float = 1.0
+    total: float = 1.0
+    n: int = 1
+    while n <= 17:
+        term = term * r / float(n)
+        total = total + term
+        n += 1
+    # Scale by 2**k in two steps so 2**k itself never overflows or underflows early.
+    half: int = k // 2
+    p1: float = 2.0 ** half
+    p2: float = 2.0 ** (k - half)
+    return total * p1 * p2
+
+
+def _reduce_2pi(x: float) -> float:
+    n: float = math.floor(x / TWO_PI_HI + 0.5)
+    return (x - n * TWO_PI_HI) - n * TWO_PI_LO
+
+
+def sin_f(x: float) -> float:
+    """Return sin(x): reduce to [-pi, pi], then a Taylor series to x**31/31!."""
+    r: float = _reduce_2pi(x)
+    r2: float = r * r
+    term: float = r
+    total: float = r
+    n: int = 1
+    while n <= 15:
+        term = -term * r2 / float((2 * n) * (2 * n + 1))
+        total = total + term
+        n += 1
+    return total
+
+
+def cos_f(x: float) -> float:
+    """Return cos(x): reduce to [-pi, pi], then a Taylor series to x**32/32!."""
+    r: float = _reduce_2pi(x)
+    r2: float = r * r
+    term: float = 1.0
+    total: float = 1.0
+    n: int = 1
+    while n <= 16:
+        term = -term * r2 / float((2 * n - 1) * (2 * n))
+        total = total + term
+        n += 1
+    return total
+
+
+def silu_f(x: float) -> float:
+    """Return x * sigmoid(x) = x / (1 + e**-x), stable for large |x|."""
+    if x >= 0.0:
+        return x / (1.0 + exp_f(-x))
+    e: float = exp_f(x)
+    return x * e / (1.0 + e)
+
+
+def rsqrt_f(x: float) -> float:
+    """Return 1 / sqrt(x) for x > 0."""
+    return 1.0 / math.sqrt(x)

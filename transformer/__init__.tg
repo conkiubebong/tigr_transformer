@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+"""tigr_transformer (import `transformer`): forward pass of one decoder family.
+
+Decoder-only causal transformer with RMSNorm, RoPE (rotate_half), grouped-query
+attention and a gated SiLU MLP, built on tigr_tensor tensors and tigr_compute
+ExecutionPlans on the CPU scalar reference backend; weights load through
+tigr_modelio (safetensors + manifest + SHA-256).
+
+FORWARD ONLY: no backward pass or gradients (they wait for tigr_nn autograd),
+no KV cache (task I02), no sampling. CPU scalar only; no acceleration claimed."""
+from ._smath import exp_f, sin_f, cos_f, silu_f, rsqrt_f
+from ._config import ModelDims, ModelConfig, make_config, validate_config, copy_config, config_from_manifest
+from ._config import MAX_CONTEXT, MAX_WIDTH, MAX_LAYERS
+from ._ops import shape1, shape2, row_view, full_view, linear, add_t, mul_t, rmsnorm, rope_angle, rope
+from ._ops import softmax_list, attention, silu_t, gated_mlp, embed
+from ._model import TransformerModel, load_model, check_weights_index, weight_name, weight_shape, weight_count
+from ._model import W_EMBED, W_FINAL_NORM, W_LM_HEAD, W_GLOBAL, W_PER_LAYER
+from ._model import L_IN_NORM, L_Q, L_K, L_V, L_O, L_POST_NORM, L_GATE, L_UP, L_DOWN

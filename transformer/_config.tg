@@ -1,0 +1,136 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+"""Checked configuration of one decoder family: decoder-only causal transformer
+with RMSNorm, RoPE (rotate_half pairing), grouped-query attention and a gated
+(SiLU) MLP, untied lm_head (docs/02-training.md, "one declared architecture family").
+
+Two small classes instead of one wide one: DaoMai 0.2.36 --strict native builds
+leak a whole instance of a class with 9 or more fields when one of them is a
+list[float]/list[str]/list[bool] or a class (F02 report, gap 2). ModelDims has
+8 int fields; ModelConfig has 3 fields."""
+
+from tensor import TensorError
+from tigr_modelio import ModelManifest
+
+# Bounds of this forward reference. MAX_CONTEXT keeps every per-step plan inside
+# tigr_compute's hard caps (max_depth 256: the attention mix chain has depth
+# context+2). MAX_WIDTH keeps every matvec plan (one dot per output row) under
+# max_ops 4096.
+MAX_CONTEXT: int = 128
+MAX_WIDTH: int = 4096
+MAX_LAYERS: int = 256
+
+
+class ModelDims:
+    """Integer shape of the model.
+
+    d_model is the residual width (manifest dims.hidden, HF hidden_size).
+    ffn_dim is the gated-MLP inner width (HF intermediate_size)."""
+
+    n_layers: int
+    d_model: int
+    n_heads: int
+    n_kv_heads: int
+    head_dim: int
+    ffn_dim: int
+    vocab_size: int
+    max_context: int
+
+    def __init__(self, n_layers: int, d_model: int, n_heads: int, n_kv_heads: int, head_dim: int,
+                 ffn_dim: int, vocab_size: int, max_context: int) -> None:
+        self.n_layers = n_layers
+        self.d_model = d_model
+        self.n_heads = n_heads
+        self.n_kv_heads = n_kv_heads
+        self.head_dim = head_dim
+        self.ffn_dim = ffn_dim
+        self.vocab_size = vocab_size
+        self.max_context = max_context
+
+
+class ModelConfig:
+    """A validated decoder configuration. Construct with make_config()."""
+
+    dims: ModelDims
+    rope_theta: float
+    norm_eps: float
+
+    def __init__(self, dims: ModelDims, rope_theta: float, norm_eps: float) -> None:
+        self.dims = dims
+        self.rope_theta = rope_theta
+        self.norm_eps = norm_eps
+
+    def q_width(self) -> int:
+        """Return n_heads * head_dim (width of the q projection)."""
+        return self.dims.n_heads * self.dims.head_dim
+
+    def kv_width(self) -> int:
+        """Return n_kv_heads * head_dim (width of the k and v projections)."""
+        return self.dims.n_kv_heads * self.dims.head_dim
+
+    def group_size(self) -> int:
+        """Return n_heads // n_kv_heads: query heads that share one K/V head."""
+        return self.dims.n_heads // self.dims.n_kv_heads
+
+
+def _range(value: int, lo: int, hi: int, detail: str) -> None:
+    if value < lo or value > hi:
+        raise TensorError("INVALID_INPUT", detail, "config value out of range")
+
+
+def validate_config(c: ModelConfig) -> None:
+    """Raise TensorError unless the configuration is consistent.
+
+    Rules, first failure wins: every dim >= 1 and within this reference's bounds;
+    n_kv_heads <= n_heads and n_heads % n_kv_heads == 0 (GQA groups);
+    head_dim even (RoPE rotates pairs); q and kv widths <= MAX_WIDTH;
+    rope_theta finite and > 1; norm_eps finite and in (0, 1)."""
+    d: ModelDims = c.dims
+    _range(d.n_layers, 1, MAX_LAYERS, "config.n_layers")
+    _range(d.d_model, 1, MAX_WIDTH, "config.d_model")
+    _range(d.n_heads, 1, MAX_WIDTH, "config.n_heads")
+    _range(d.n_kv_heads, 1, MAX_WIDTH, "config.n_kv_heads")
+    _range(d.head_dim, 1, MAX_WIDTH, "config.head_dim")
+    _range(d.ffn_dim, 1, MAX_WIDTH, "config.ffn_dim")
+    _range(d.vocab_size, 1, MAX_WIDTH, "config.vocab_size")
+    _range(d.max_context, 1, MAX_CONTEXT, "config.max_context")
+    if d.n_kv_heads > d.n_heads or d.n_heads % d.n_kv_heads != 0:
+        raise TensorError("INVALID_INPUT", "config.gqa_groups", "n_heads must be a multiple of n_kv_heads")
+    if d.head_dim % 2 != 0:
+        raise TensorError("INVALID_INPUT", "config.head_dim_odd", "RoPE needs an even head_dim")
+    if d.n_heads * d.head_dim > MAX_WIDTH:
+        raise TensorError("INVALID_INPUT", "config.q_width", "n_heads * head_dim exceeds the reference bound")
+    theta: float = c.rope_theta
+    if theta != theta or theta <= 1.0 or theta > 1.0e12:
+        raise TensorError("INVALID_INPUT", "config.rope_theta", "rope_theta must be finite and > 1")
+    eps: float = c.norm_eps
+    if eps != eps or eps <= 0.0 or eps >= 1.0:
+        raise TensorError("INVALID_INPUT", "config.norm_eps", "norm_eps must be in (0, 1)")
+
+
+def make_config(n_layers: int, d_model: int, n_heads: int, n_kv_heads: int, head_dim: int,
+                ffn_dim: int, vocab_size: int, max_context: int, rope_theta: float,
+                norm_eps: float) -> ModelConfig:
+    """Build and validate a ModelConfig (raises TensorError INVALID_INPUT/config.*)."""
+    dims: ModelDims = ModelDims(n_layers, d_model, n_heads, n_kv_heads, head_dim, ffn_dim, vocab_size, max_context)
+    c: ModelConfig = ModelConfig(dims, rope_theta, norm_eps)
+    validate_config(c)
+    return c
+
+
+def copy_config(c: ModelConfig) -> ModelConfig:
+    """Return an independent copy of c (class instances are move-only under --strict)."""
+    d: ModelDims = c.dims
+    dims: ModelDims = ModelDims(d.n_layers, d.d_model, d.n_heads, d.n_kv_heads, d.head_dim, d.ffn_dim,
+                                d.vocab_size, d.max_context)
+    out: ModelConfig = ModelConfig(dims, c.rope_theta, c.norm_eps)
+    return out
+
+
+def config_from_manifest(m: ModelManifest, ffn_dim: int, rope_theta: float, norm_eps: float) -> ModelConfig:
+    """Build a validated config from a ModelManifest's dims plus the three values
+    the manifest does not carry (ffn_dim, rope_theta, norm_eps). The architecture
+    must be decoder_causal_v1."""
+    if m.architecture != "decoder_causal_v1":
+        raise TensorError("UNSUPPORTED", "architecture.unknown", "only decoder_causal_v1 is supported")
+    return make_config(m.dims_layers, m.dims_hidden, m.dims_heads, m.dims_kv_heads, m.dims_head_dim,
+                       ffn_dim, m.dims_vocab, m.dims_max_context, rope_theta, norm_eps)

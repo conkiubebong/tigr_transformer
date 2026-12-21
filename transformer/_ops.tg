@@ -1,0 +1,447 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+"""Forward building blocks of the decoder (forward only, no gradients).
+
+Activations are 2-D row-major owner tensors [T, width] (T = sequence length)
+in the weights' dtype (f32 or f64). Every function returns a NEW owner tensor
+that the caller must close(); inputs are only borrowed.
+
+Where the arithmetic runs (CPU scalar only, no SIMD/GPU/NPU, nothing claimed):
+- Through tigr_compute ExecutionPlans on CpuReferenceBackend.submit():
+  linear (one `dot` per output row), elementwise add/mul (residuals and the
+  MLP gate), the RoPE combine x*C + R*S, attention scores (q.k dots) and the
+  attention mix (full(p_j) * v_j accumulated with add).
+- Direct tigr_tensor kernels (no plan): RMSNorm (dot for the sum of squares,
+  fill_f/mul for the scaling, copy_tensor into the row), the embedding gather
+  (copy_tensor) and copying a per-head plan result into its row slice.
+- Host scalar float math (no tensor op exists): 1/sqrt in RMSNorm, the softmax
+  shift/exp/normalise, silu, and the RoPE cos/sin tables (transformer._smath).
+
+Plan bindings are always fresh read-only views of the caller's tensors (the
+borrowed-as-view pattern tigr_compute itself uses), and plan outputs are fresh
+owner tensors: a view_rw output would collide with the backend's own view_rw
+(tigr_tensor rule 5, RESOURCE_BUSY/buffer.rw_overlap)."""
+
+import math
+from tensor import TensorError, TensorDesc, view, tensor_empty, dtype_bytes
+from tensor import dot, mul, fill_f, copy_tensor, from_list_f, to_list_f
+from compute import ExecutionPlan, PlanLimits, CpuReferenceBackend, ExecResult
+from ._smath import exp_f, sin_f, cos_f, silu_f, rsqrt_f
+
+OWNER: str = "transformer.fwd"
+PLAN_MAX_DEPTH: int = 256
+PLAN_MAX_OPS: int = 4096
+
+
+def shape1(n: int) -> list[int]:
+    """Return [n]."""
+    s: list[int] = []
+    s.append(n)
+    return s
+
+
+def shape2(a: int, b: int) -> list[int]:
+    """Return [a, b]."""
+    s: list[int] = []
+    s.append(a)
+    s.append(b)
+    return s
+
+
+def _require_2d(t: TensorDesc, name: str) -> None:
+    if len(t.shape) != 2:
+        raise TensorError("INVALID_INPUT", "shape.rank", name + " must be a 2-D tensor")
+
+
+def _require_dtype(a: TensorDesc, b: TensorDesc) -> None:
+    if a.dtype != b.dtype:
+        raise TensorError("INVALID_INPUT", "dtype.mismatch", "tensor dtypes differ")
+
+
+def _require_dim(got: int, want: int, detail: str) -> None:
+    if got != want:
+        raise TensorError("INVALID_INPUT", detail, "tensor shape does not match the operation")
+
+
+def row_view(t: TensorDesc, row: int, col0: int, n: int, writable: bool = False) -> TensorDesc:
+    """Return a 1-D view [n] of t[row, col0:col0+n] for a 2-D tensor t (caller closes it)."""
+    _require_2d(t, "tensor")
+    shp: list[int] = shape1(n)
+    strd: list[int] = shape1(t.strides[1])
+    off: int = t.byte_offset + (row * t.strides[0] + col0 * t.strides[1]) * dtype_bytes(t.dtype)
+    return view(t, shp, strd, off, writable)
+
+
+def full_view(t: TensorDesc) -> TensorDesc:
+    """Return a read-only view of the whole tensor (for plan input bindings)."""
+    return view(t, t.shape, t.strides, t.byte_offset, False)
+
+
+def _close_all(ts: list[TensorDesc]) -> None:
+    for t in ts:
+        t.close()
+
+
+def _limits(ops: int) -> PlanLimits:
+    if ops > PLAN_MAX_OPS:
+        raise TensorError("OVERFLOW", "plan.ops", "operation needs more plan ops than tigr_compute allows")
+    lim: PlanLimits = PlanLimits(ops, PLAN_MAX_DEPTH)
+    return lim
+
+
+def linear(be: CpuReferenceBackend, x: TensorDesc, w: TensorDesc) -> TensorDesc:
+    """y[t, o] = sum_i w[o, i] * x[t, i] (HF/PyTorch nn.Linear layout, no bias).
+
+    x: [T, n_in], w: [n_out, n_in]; returns y: [T, n_out]. Each row of y is one
+    ExecutionPlan submit with one `dot` per output (f64 accumulation, then the
+    value is rounded to the tensor dtype when written)."""
+    _require_2d(x, "x")
+    _require_2d(w, "w")
+    _require_dtype(x, w)
+    n_in: int = x.shape[1]
+    n_out: int = w.shape[0]
+    _require_dim(w.shape[1], n_in, "shape.mismatch")
+    lim: PlanLimits = _limits(n_out)
+    p: ExecutionPlan = ExecutionPlan("plan.transformer.linear", lim)
+    vec: list[int] = shape1(n_in)
+    rows: list[int] = []
+    for o in range(n_out):
+        rows.append(p.declare_input(w.dtype, vec))
+    xin: int = p.declare_input(x.dtype, vec)
+    for o2 in range(n_out):
+        p.dot(rows[o2], xin)
+    p.seal()
+    ins: list[TensorDesc] = []
+    for o3 in range(n_out):
+        wv: TensorDesc = row_view(w, o3, 0, n_in)
+        ins.append(wv)
+    outs: list[TensorDesc] = []
+    vals: list[float] = []
+    for t in range(x.shape[0]):
+        xv: TensorDesc = row_view(x, t, 0, n_in)
+        ins.append(xv)
+        r: ExecResult = be.submit(p, ins, outs)
+        for j in range(n_out):
+            vals.append(r.scalars[j])
+        ins[len(ins) - 1].close()
+        ins.pop()
+    _close_all(ins)
+    yshape: list[int] = shape2(x.shape[0], n_out)
+    y: TensorDesc = tensor_empty(x.dtype, yshape, OWNER)
+    from_list_f(y, vals)
+    return y
+
+
+def _elementwise(be: CpuReferenceBackend, a: TensorDesc, b: TensorDesc, is_mul: bool) -> TensorDesc:
+    _require_dtype(a, b)
+    lim: PlanLimits = _limits(2)
+    p: ExecutionPlan = ExecutionPlan("plan.transformer.elementwise", lim)
+    ia: int = p.declare_input(a.dtype, a.shape)
+    ib: int = p.declare_input(b.dtype, b.shape)
+    oo: int = p.declare_output(a.dtype, a.shape)
+    r: int = -1
+    if is_mul:
+        r = p.mul(ia, ib)
+    else:
+        r = p.add(ia, ib)
+    p.store(r, oo)
+    p.seal()
+    ins: list[TensorDesc] = []
+    av: TensorDesc = full_view(a)
+    ins.append(av)
+    bv: TensorDesc = full_view(b)
+    ins.append(bv)
+    outs: list[TensorDesc] = []
+    o: TensorDesc = tensor_empty(a.dtype, a.shape, OWNER)
+    outs.append(o)
+    be.submit(p, ins, outs)
+    _close_all(ins)
+    return outs.pop()
+
+
+def add_t(be: CpuReferenceBackend, a: TensorDesc, b: TensorDesc) -> TensorDesc:
+    """Return a + b (same dtype and shape) through an ExecutionPlan."""
+    return _elementwise(be, a, b, False)
+
+
+def mul_t(be: CpuReferenceBackend, a: TensorDesc, b: TensorDesc) -> TensorDesc:
+    """Return a * b elementwise (same dtype and shape) through an ExecutionPlan."""
+    return _elementwise(be, a, b, True)
+
+
+def rmsnorm(x: TensorDesc, weight: TensorDesc, eps: float) -> TensorDesc:
+    """RMSNorm over the last axis: y[t, :] = x[t, :] / sqrt(mean(x[t, :]**2) + eps) * weight.
+
+    x: [T, D], weight: [D]. Uses tigr_tensor kernels directly: dot (sum of
+    squares, f64 accumulation), fill_f + mul (scale by the host-computed
+    1/sqrt), mul by weight, copy_tensor into row t."""
+    _require_2d(x, "x")
+    _require_dtype(x, weight)
+    d: int = x.shape[1]
+    if len(weight.shape) != 1:
+        raise TensorError("INVALID_INPUT", "shape.rank", "weight must be 1-D")
+    _require_dim(weight.shape[0], d, "shape.mismatch")
+    if eps != eps or eps <= 0.0:
+        raise TensorError("INVALID_INPUT", "config.norm_eps", "norm_eps must be > 0")
+    vec: list[int] = shape1(d)
+    y: TensorDesc = tensor_empty(x.dtype, x.shape, OWNER)
+    s: TensorDesc = tensor_empty(x.dtype, vec, OWNER)
+    tmp: TensorDesc = tensor_empty(x.dtype, vec, OWNER)
+    for t in range(x.shape[0]):
+        xv: TensorDesc = row_view(x, t, 0, d)
+        ss: float = dot(xv, xv)
+        r: float = rsqrt_f(ss / float(d) + eps)
+        fill_f(s, r)
+        mul(xv, s, tmp)
+        mul(tmp, weight, tmp)
+        yv: TensorDesc = row_view(y, t, 0, d, True)
+        copy_tensor(tmp, yv)
+        yv.close()
+        xv.close()
+    s.close()
+    tmp.close()
+    return y
+
+
+def rope_angle(pos: int, i: int, head_dim: int, theta: float) -> float:
+    """Return pos * theta**(-2i/head_dim), the angle of rotary pair i at position pos."""
+    expo: float = -2.0 * float(i) / float(head_dim)
+    return float(pos) * (theta ** expo)
+
+
+def rope(be: CpuReferenceBackend, x: TensorDesc, n_heads: int, head_dim: int, theta: float,
+         pos0: int) -> TensorDesc:
+    """Apply rotary position embedding to every head of x: [T, n_heads*head_dim].
+
+    Row t has position pos0 + t. Pairing is HF "rotate_half": within a head,
+    element i (i < head_dim/2) pairs with i + head_dim/2, and with
+    a = theta**(-2i/head_dim) * pos:
+        out[i]        = x[i] * cos(a) - x[i + half] * sin(a)
+        out[i + half] = x[i + half] * cos(a) + x[i] * sin(a)
+    The cos/sin tables C, S and the partner tensor R (R[c] = x[partner(c)])
+    are built on the host; out = x*C + R*S runs as one ExecutionPlan."""
+    _require_2d(x, "x")
+    width: int = n_heads * head_dim
+    _require_dim(x.shape[1], width, "shape.mismatch")
+    if head_dim % 2 != 0:
+        raise TensorError("INVALID_INPUT", "config.head_dim_odd", "RoPE needs an even head_dim")
+    n_t: int = x.shape[0]
+    half: int = head_dim // 2
+    xs: list[float] = to_list_f(x)
+    cv: list[float] = []
+    sv: list[float] = []
+    rv: list[float] = []
+    for t in range(n_t):
+        for h in range(n_heads):
+            base: int = t * width + h * head_dim
+            for c in range(head_dim):
+                i: int = c
+                partner: int = c + half
+                sign: float = -1.0
+                if c >= half:
+                    i = c - half
+                    partner = c - half
+                    sign = 1.0
+                a: float = rope_angle(pos0 + t, i, head_dim, theta)
+                cv.append(cos_f(a))
+                sv.append(sign * sin_f(a))
+                rv.append(xs[base + partner])
+    ct: TensorDesc = tensor_empty(x.dtype, x.shape, OWNER)
+    from_list_f(ct, cv)
+    st: TensorDesc = tensor_empty(x.dtype, x.shape, OWNER)
+    from_list_f(st, sv)
+    rt: TensorDesc = tensor_empty(x.dtype, x.shape, OWNER)
+    from_list_f(rt, rv)
+    lim: PlanLimits = _limits(4)
+    p: ExecutionPlan = ExecutionPlan("plan.transformer.rope", lim)
+    ix: int = p.declare_input(x.dtype, x.shape)
+    ic: int = p.declare_input(x.dtype, x.shape)
+    i_s: int = p.declare_input(x.dtype, x.shape)
+    ir: int = p.declare_input(x.dtype, x.shape)
+    oo: int = p.declare_output(x.dtype, x.shape)
+    t1: int = p.mul(ix, ic)
+    t2: int = p.mul(ir, i_s)
+    t3: int = p.add(t1, t2)
+    p.store(t3, oo)
+    p.seal()
+    ins: list[TensorDesc] = []
+    xv: TensorDesc = full_view(x)
+    ins.append(xv)
+    ins.append(ct)
+    ins.append(st)
+    ins.append(rt)
+    outs: list[TensorDesc] = []
+    o: TensorDesc = tensor_empty(x.dtype, x.shape, OWNER)
+    outs.append(o)
+    be.submit(p, ins, outs)
+    _close_all(ins)
+    return outs.pop()
+
+
+def _scores(be: CpuReferenceBackend, q: TensorDesc, k: TensorDesc, t: int, h: int, kh: int,
+            head_dim: int) -> list[float]:
+    # q[t, head h] . k[j, kv head kh] for j = 0..t (causal), one plan, t+1 dots.
+    lim: PlanLimits = _limits(t + 1)
+    p: ExecutionPlan = ExecutionPlan("plan.transformer.scores", lim)
+    vec: list[int] = shape1(head_dim)
+    iq: int = p.declare_input(q.dtype, vec)
+    keys: list[int] = []
+    for j in range(t + 1):
+        keys.append(p.declare_input(k.dtype, vec))
+    for j2 in range(t + 1):
+        p.dot(iq, keys[j2])
+    p.seal()
+    ins: list[TensorDesc] = []
+    qv: TensorDesc = row_view(q, t, h * head_dim, head_dim)
+    ins.append(qv)
+    for j3 in range(t + 1):
+        kv: TensorDesc = row_view(k, j3, kh * head_dim, head_dim)
+        ins.append(kv)
+    outs: list[TensorDesc] = []
+    r: ExecResult = be.submit(p, ins, outs)
+    _close_all(ins)
+    out: list[float] = []
+    for j4 in range(t + 1):
+        out.append(r.scalars[j4])
+    return out
+
+
+def softmax_list(s: list[float]) -> list[float]:
+    """Numerically stable softmax: exp(s_j - max) / sum."""
+    m: float = s[0]
+    for v in s:
+        if v > m:
+            m = v
+    e: list[float] = []
+    z: float = 0.0
+    for v2 in s:
+        ev: float = exp_f(v2 - m)
+        e.append(ev)
+        z = z + ev
+    out: list[float] = []
+    for v3 in e:
+        out.append(v3 / z)
+    return out
+
+
+def _mix(be: CpuReferenceBackend, v: TensorDesc, probs: list[float], kh: int, head_dim: int) -> TensorDesc:
+    # sum_j probs[j] * v[j, kv head kh] as one plan: full(p_j) * v_j chained with add.
+    n: int = len(probs)
+    lim: PlanLimits = _limits(3 * n + 1)
+    p: ExecutionPlan = ExecutionPlan("plan.transformer.mix", lim)
+    vec: list[int] = shape1(head_dim)
+    vals: list[int] = []
+    for j in range(n):
+        vals.append(p.declare_input(v.dtype, vec))
+    oo: int = p.declare_output(v.dtype, vec)
+    acc: int = -1
+    for j2 in range(n):
+        f: int = p.full(v.dtype, vec, probs[j2])
+        term: int = p.mul(f, vals[j2])
+        if acc < 0:
+            acc = term
+        else:
+            acc = p.add(acc, term)
+    p.store(acc, oo)
+    p.seal()
+    ins: list[TensorDesc] = []
+    for j3 in range(n):
+        vv: TensorDesc = row_view(v, j3, kh * head_dim, head_dim)
+        ins.append(vv)
+    outs: list[TensorDesc] = []
+    o: TensorDesc = tensor_empty(v.dtype, vec, OWNER)
+    outs.append(o)
+    be.submit(p, ins, outs)
+    _close_all(ins)
+    return outs.pop()
+
+
+def attention(be: CpuReferenceBackend, q: TensorDesc, k: TensorDesc, v: TensorDesc, n_heads: int,
+              n_kv_heads: int, head_dim: int) -> TensorDesc:
+    """Causal scaled-dot-product grouped-query attention (no KV cache).
+
+    q: [T, n_heads*head_dim], k and v: [T, n_kv_heads*head_dim] (RoPE already
+    applied to q and k). Query head h reads K/V head h // (n_heads // n_kv_heads).
+    For each t and h: s_j = q_t.k_j / sqrt(head_dim) for j <= t,
+    p = softmax(s), out[t, h] = sum_j p_j v_j. Returns [T, n_heads*head_dim]."""
+    _require_2d(q, "q")
+    _require_2d(k, "k")
+    _require_2d(v, "v")
+    _require_dtype(q, k)
+    _require_dtype(q, v)
+    if n_kv_heads < 1 or n_heads % n_kv_heads != 0:
+        raise TensorError("INVALID_INPUT", "config.gqa_groups", "n_heads must be a multiple of n_kv_heads")
+    n_t: int = q.shape[0]
+    _require_dim(q.shape[1], n_heads * head_dim, "shape.mismatch")
+    _require_dim(k.shape[1], n_kv_heads * head_dim, "shape.mismatch")
+    _require_dim(v.shape[1], n_kv_heads * head_dim, "shape.mismatch")
+    _require_dim(k.shape[0], n_t, "shape.mismatch")
+    _require_dim(v.shape[0], n_t, "shape.mismatch")
+    group: int = n_heads // n_kv_heads
+    scale: float = 1.0 / math.sqrt(float(head_dim))
+    out: TensorDesc = tensor_empty(q.dtype, q.shape, OWNER)
+    for t in range(n_t):
+        for h in range(n_heads):
+            kh: int = h // group
+            raw: list[float] = _scores(be, q, k, t, h, kh, head_dim)
+            scaled: list[float] = []
+            for s in raw:
+                scaled.append(s * scale)
+            probs: list[float] = softmax_list(scaled)
+            head: TensorDesc = _mix(be, v, probs, kh, head_dim)
+            dst: TensorDesc = row_view(out, t, h * head_dim, head_dim, True)
+            copy_tensor(head, dst)
+            dst.close()
+            head.close()
+    return out
+
+
+def silu_t(x: TensorDesc) -> TensorDesc:
+    """Return silu(x) = x * sigmoid(x) elementwise (host scalar math)."""
+    xs: list[float] = to_list_f(x)
+    ys: list[float] = []
+    for v in xs:
+        ys.append(silu_f(v))
+    y: TensorDesc = tensor_empty(x.dtype, x.shape, OWNER)
+    from_list_f(y, ys)
+    return y
+
+
+def gated_mlp(be: CpuReferenceBackend, x: TensorDesc, w_gate: TensorDesc, w_up: TensorDesc,
+              w_down: TensorDesc) -> TensorDesc:
+    """Gated (SwiGLU-style) MLP: down(silu(gate(x)) * up(x)).
+
+    x: [T, D], w_gate and w_up: [F, D], w_down: [D, F]; returns [T, D]."""
+    g: TensorDesc = linear(be, x, w_gate)
+    u: TensorDesc = linear(be, x, w_up)
+    a: TensorDesc = silu_t(g)
+    m: TensorDesc = mul_t(be, a, u)
+    y: TensorDesc = linear(be, m, w_down)
+    g.close()
+    u.close()
+    a.close()
+    m.close()
+    return y
+
+
+def embed(table: TensorDesc, tokens: list[int]) -> TensorDesc:
+    """Gather rows of the embedding table [V, D] for tokens (copy_tensor per row).
+
+    A token id outside 0..V-1 raises INVALID_INPUT/token.range before anything
+    is allocated; an empty sequence raises INVALID_INPUT/tokens.empty."""
+    _require_2d(table, "table")
+    n_v: int = table.shape[0]
+    d: int = table.shape[1]
+    if len(tokens) < 1:
+        raise TensorError("INVALID_INPUT", "tokens.empty", "need at least one token")
+    for tok in tokens:
+        if tok < 0 or tok >= n_v:
+            raise TensorError("INVALID_INPUT", "token.range", "token id outside the vocabulary")
+    xshape: list[int] = shape2(len(tokens), d)
+    x: TensorDesc = tensor_empty(table.dtype, xshape, OWNER)
+    for t in range(len(tokens)):
+        src: TensorDesc = row_view(table, tokens[t], 0, d)
+        dst: TensorDesc = row_view(x, t, 0, d, True)
+        copy_tensor(src, dst)
+        dst.close()
+        src.close()
+    return x

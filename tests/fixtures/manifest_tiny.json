@@ -1,0 +1,33 @@
+{
+  "schema": "tann.model.manifest/1",
+  "manifest_digest": "0000000000000000000000000000000000000000000000000000000000000000",
+  "model_id": "fixture.tiny_decoder",
+  "version": "0.1.0",
+  "family": "fixture",
+  "architecture": "decoder_causal_v1",
+  "artifact_key": {"model_id": "fixture.tiny_decoder", "version": "0.1.0", "weights_digest": "2a18281322bb7313bc3b867f000e281fe6d623408a79440435cef584aaa75bc8",
+                   "format": "safetensors", "tokenizer_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "config_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
+  "format": "safetensors",
+  "files": [
+    {"role": "weights", "digest": "2a18281322bb7313bc3b867f000e281fe6d623408a79440435cef584aaa75bc8", "byte_len": 7080, "media_type": "application/x-safetensors",
+     "storage_dtypes": ["f32"]},
+    {"role": "tokenizer", "digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "byte_len": 10, "media_type": "application/json", "storage_dtypes": []}
+  ],
+  "tokenizer": {"digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "kind": "bpe", "version": "1"},
+  "config_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "dims": {"layers": 2, "hidden": 8, "heads": 2, "kv_heads": 1, "head_dim": 4, "vocab": 16, "max_context": 8},
+  "tensor_limits": {"max_tensors": 32, "max_tensor_bytes": 4096, "max_rank": 8},
+  "compute_dtype": "f32",
+  "quantization": {"scheme": "none"},
+  "required_ops": ["matmul"],
+  "inference_support": "UNSUPPORTED",
+  "training_support": "UNSUPPORTED",
+  "lineage": {"parent_keys": [], "teacher_keys": [], "derivation": "original"},
+  "license_ref": "license.mit",
+  "source_provenance_ref": "prov.fixture",
+  "approval_status": "imported",
+  "resource_estimates": [],
+  "tested_runtimes": [],
+  "origin_id": "origin.local",
+  "mutability": "immutable"
+}

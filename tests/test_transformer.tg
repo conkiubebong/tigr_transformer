@@ -1,0 +1,476 @@
+# Tests for transformer (tigr_transformer), forward only. Run from the repository root:
+#   daomai run --path . --path ..\tigr_tensor --path ..\tigr_compute --path ..\tigr_modelio
+#              --path ..\tigr_modelio\module tests/test_transformer.tg
+# Unit expectations are hand-derived (see the comments); the full-model expectations
+# come from tests/make_fixtures.ps1, an independent .NET double reference.
+import math
+from tensor import TensorError, TensorDesc, tensor_empty, from_list_f, to_list_f
+from tensor import live_tensor_count, live_buffer_count
+from compute import CpuReferenceBackend
+from tigr_modelio import ModelManifest, Limits, SafetensorsIndex, parse, load_tensor
+from tigr_modelio import parse_manifest_json, read_file_bounded
+from transformer import ModelConfig, make_config, config_from_manifest, exp_f, sin_f, cos_f, silu_f
+from transformer import shape1, shape2, linear, rmsnorm, rope, attention, gated_mlp, embed, softmax_list
+from transformer import TransformerModel, load_model, weight_count, W_EMBED, W_GLOBAL, L_IN_NORM, L_Q, L_K, L_V
+
+passed: list[int] = [0]
+failed: list[int] = [0]
+maxdiff: list[float] = [0.0]
+
+WEIGHTS: str = "tests/fixtures/tiny_decoder.safetensors"
+MANIFEST: str = "tests/fixtures/manifest_tiny.json"
+EXPECTED: str = "tests/fixtures/expected.safetensors"
+F32_TOL: float = 0.0001
+
+
+def check(name: str, ok: bool) -> None:
+    if ok:
+        passed[0] = passed[0] + 1
+    else:
+        failed[0] = failed[0] + 1
+        print("FAIL", name)
+
+
+def check_err(name: str, e: TensorError, code: str, detail: str) -> None:
+    ok: bool = e.code == code and e.detail == detail
+    if not ok:
+        print("  got", e.code, e.detail)
+    check(name, ok)
+
+
+def no_error(name: str) -> None:
+    check(name + " (expected an error, none raised)", False)
+
+
+def near(name: str, got: float, want: float, tol: float) -> None:
+    d: float = got - want
+    if d < 0.0:
+        d = -d
+    if d > tol:
+        print("  ", name, "got", got, "want", want)
+    check(name, d <= tol)
+
+
+def all_near(name: str, got: list[float], want: list[float], tol: float) -> float:
+    """Check elementwise |got-want| <= tol; return the max abs difference."""
+    if len(got) != len(want):
+        check(name + " length", False)
+        return 1.0e30
+    worst: float = 0.0
+    for i in range(len(got)):
+        d: float = got[i] - want[i]
+        if d < 0.0:
+            d = -d
+        if d > worst:
+            worst = d
+    if worst > tol:
+        print("  ", name, "max abs diff", worst)
+    check(name, worst <= tol)
+    return worst
+
+
+def f64_tensor(rows: int, cols: int, vals: list[float]) -> TensorDesc:
+    shp: list[int] = shape2(rows, cols)
+    t: TensorDesc = tensor_empty("f64", shp, "test")
+    from_list_f(t, vals)
+    return t
+
+
+def f64_vec(vals: list[float]) -> TensorDesc:
+    shp: list[int] = shape1(len(vals))
+    t: TensorDesc = tensor_empty("f64", shp, "test")
+    from_list_f(t, vals)
+    return t
+
+
+def tiny_config() -> ModelConfig:
+    return make_config(2, 8, 2, 1, 4, 12, 16, 8, 10000.0, 0.00001)
+
+
+# ---- try/except helpers (every parameter borrowed; E0390) ----------------
+def config_err(name: str, n_layers: int, d_model: int, n_heads: int, n_kv: int, head_dim: int, ffn: int,
+               vocab: int, ctx: int, theta: float, eps: float, detail: str) -> None:
+    try:
+        c: ModelConfig = make_config(n_layers, d_model, n_heads, n_kv, head_dim, ffn, vocab, ctx, theta, eps)
+        no_error(name + " " + str(c.dims.n_heads))
+    except TensorError as e:
+        check_err(name, e, "INVALID_INPUT", detail)
+
+
+def load_err(name: str, c: ModelConfig, m: ModelManifest, data: list[int], code: str, detail: str) -> None:
+    try:
+        model: TransformerModel = load_model(c, m, data, "test.model")
+        model.close()
+        no_error(name)
+    except TensorError as e:
+        check_err(name, e, code, detail)
+
+
+def forward_err(name: str, model: TransformerModel, tokens: list[int], code: str, detail: str) -> None:
+    try:
+        lg: TensorDesc = model.forward(tokens)
+        lg.close()
+        no_error(name)
+    except TensorError as e:
+        check_err(name, e, code, detail)
+
+
+# ---- config ---------------------------------------------------------------
+def test_config() -> None:
+    c: ModelConfig = tiny_config()
+    check("config q_width 8", c.q_width() == 8)
+    check("config kv_width 4", c.kv_width() == 4)
+    check("config group 2", c.group_size() == 2)
+    check("config eps kept", c.norm_eps == 0.00001)
+    config_err("heads not multiple of kv", 1, 8, 3, 2, 4, 8, 16, 8, 10000.0, 0.00001, "config.gqa_groups")
+    config_err("kv heads above heads", 1, 8, 2, 4, 4, 8, 16, 8, 10000.0, 0.00001, "config.gqa_groups")
+    config_err("odd head_dim", 1, 8, 2, 1, 3, 8, 16, 8, 10000.0, 0.00001, "config.head_dim_odd")
+    config_err("zero layers", 0, 8, 2, 1, 4, 8, 16, 8, 10000.0, 0.00001, "config.n_layers")
+    config_err("zero vocab", 1, 8, 2, 1, 4, 8, 0, 8, 10000.0, 0.00001, "config.vocab_size")
+    config_err("context above bound", 1, 8, 2, 1, 4, 8, 16, 129, 10000.0, 0.00001, "config.max_context")
+    config_err("eps zero", 1, 8, 2, 1, 4, 8, 16, 8, 10000.0, 0.0, "config.norm_eps")
+    config_err("eps negative", 1, 8, 2, 1, 4, 8, 16, 8, 10000.0, -1.0, "config.norm_eps")
+    config_err("theta 1", 1, 8, 2, 1, 4, 8, 16, 8, 1.0, 0.00001, "config.rope_theta")
+    mtext: list[int] = read_file_bounded(MANIFEST, 65536)
+    m: ModelManifest = parse_manifest_json(mtext)
+    cm: ModelConfig = config_from_manifest(m, 12, 10000.0, 0.00001)
+    check("config from manifest layers 2", cm.dims.n_layers == 2)
+    check("config from manifest d_model 8", cm.dims.d_model == 8)
+    check("config from manifest heads 2/1", cm.dims.n_heads == 2 and cm.dims.n_kv_heads == 1)
+    check("config from manifest head_dim 4 vocab 16 ctx 8",
+          cm.dims.head_dim == 4 and cm.dims.vocab_size == 16 and cm.dims.max_context == 8)
+
+
+# ---- scalar math (hand values: e, 1/e, sin/cos of 1 and of pi/6, pi/3) -----
+def test_smath() -> None:
+    near("exp 0", exp_f(0.0), 1.0, 0.0)
+    near("exp 1", exp_f(1.0), 2.718281828459045, 1.0e-15)
+    near("exp -1", exp_f(-1.0), 0.36787944117144233, 1.0e-16)
+    near("exp 10", exp_f(10.0), 22026.465794806718, 1.0e-10)
+    near("exp -20", exp_f(-20.0), 2.061153622438558e-09, 1.0e-23)
+    check("exp -800 underflows to 0", exp_f(-800.0) == 0.0)
+    near("sin 1", sin_f(1.0), 0.8414709848078965, 1.0e-15)
+    near("cos 1", cos_f(1.0), 0.5403023058681398, 1.0e-15)
+    near("sin pi/6", sin_f(math.pi / 6.0), 0.5, 1.0e-15)
+    near("cos pi/3", cos_f(math.pi / 3.0), 0.5, 1.0e-15)
+    near("sin 100 (reduced)", sin_f(100.0), -0.5063656411097588, 1.0e-14)
+    near("cos -7", cos_f(-7.0), 0.7539022543433046, 1.0e-15)
+    near("silu 1 = 1/(1+1/e)", silu_f(1.0), 0.7310585786300049, 1.0e-15)
+    near("silu -1 = -1/(1+e)", silu_f(-1.0), -0.2689414213699951, 1.0e-15)
+    near("silu 0", silu_f(0.0), 0.0, 0.0)
+    s: list[float] = []
+    s.append(0.0)
+    s.append(1.0986122886681098)
+    p: list[float] = softmax_list(s)
+    near("softmax [0, ln3] -> 1/4", p[0], 0.25, 1.0e-15)
+    near("softmax [0, ln3] -> 3/4", p[1], 0.75, 1.0e-15)
+
+
+# ---- linear: [1,2,3] . rows [1,0,-1] and [.5,.5,.5] = [-2, 3] --------------
+def test_linear(be: CpuReferenceBackend) -> None:
+    xv: list[float] = [1.0, 2.0, 3.0, -1.0, 0.0, 4.0]
+    x: TensorDesc = f64_tensor(2, 3, xv)
+    wv: list[float] = [1.0, 0.0, -1.0, 0.5, 0.5, 0.5]
+    w: TensorDesc = f64_tensor(2, 3, wv)
+    y: TensorDesc = linear(be, x, w)
+    got: list[float] = to_list_f(y)
+    want: list[float] = [-2.0, 3.0, -5.0, 1.5]
+    all_near("linear hand values", got, want, 0.0)
+    check("linear shape [2,2]", y.shape[0] == 2 and y.shape[1] == 2)
+    y.close()
+    x.close()
+    w.close()
+
+
+# ---- RMSNorm ------------------------------------------------------------
+# Row 0: x=[2,-2,2,-2], mean(x^2)=4, r = 1/sqrt(4.00001) = 0.5*(1+2.5e-6)^-1/2
+#        = 0.5*(1 - 1.25e-6 + 2.34375e-12) = 0.499999375001171875;
+#        y = x*r*w with w=[1,2,0.5,-1] = [2r, -4r, r, 2r].
+# Row 1: x=[3,4,0,0], mean(x^2)=6.25, r = 0.4*(1+1.6e-6)^-1/2
+#        = 0.4*(1 - 8e-7 + 9.6e-13) = 0.399999680000384; y = [3r, 8r, 0, 0].
+def test_rmsnorm() -> None:
+    xv: list[float] = [2.0, -2.0, 2.0, -2.0, 3.0, 4.0, 0.0, 0.0]
+    x: TensorDesc = f64_tensor(2, 4, xv)
+    wl: list[float] = [1.0, 2.0, 0.5, -1.0]
+    w: TensorDesc = f64_vec(wl)
+    y: TensorDesc = rmsnorm(x, w, 0.00001)
+    got: list[float] = to_list_f(y)
+    want: list[float] = [0.99999875000234375, -1.9999975000046875, 0.499999375001171875, 0.99999875000234375,
+                         1.199999040001152, 3.199997440003072, 0.0, 0.0]
+    all_near("rmsnorm hand values (f64)", got, want, 1.0e-14)
+    y.close()
+    x.close()
+    w.close()
+
+
+# ---- RoPE ---------------------------------------------------------------
+# head_dim 4, theta 10000: pair 0 = (0,2) angle pos*1, pair 1 = (1,3) angle pos*0.01.
+# x=[1,1,0,0] at pos 1 -> [cos 1, cos 0.01, sin 1, sin 0.01].
+def test_rope(be: CpuReferenceBackend) -> None:
+    xv: list[float] = [1.0, 1.0, 0.0, 0.0]
+    x: TensorDesc = f64_tensor(1, 4, xv)
+    y: TensorDesc = rope(be, x, 1, 4, 10000.0, 1)
+    got: list[float] = to_list_f(y)
+    want: list[float] = [0.5403023058681398, 0.9999500004166653, 0.8414709848078965, 0.009999833334166664]
+    all_near("rope pos 1 hand values", got, want, 1.0e-15)
+    y.close()
+    x.close()
+    # Position 0 is the identity (cos 0 = 1, sin 0 = 0), exactly.
+    zv: list[float] = [0.3, -1.25, 2.0, 0.75, -0.5, 4.0, 1.5, -3.0]
+    z: TensorDesc = f64_tensor(1, 8, zv)
+    zr: TensorDesc = rope(be, z, 2, 4, 10000.0, 0)
+    zgot: list[float] = to_list_f(zr)
+    all_near("rope pos 0 identity (2 heads)", zgot, zv, 0.0)
+    zr.close()
+    z.close()
+    # Two rows: row t uses position pos0 + t; row 1 here equals the pos-1 case.
+    tv: list[float] = [5.0, 6.0, 7.0, 8.0, 1.0, 1.0, 0.0, 0.0]
+    two: TensorDesc = f64_tensor(2, 4, tv)
+    tr: TensorDesc = rope(be, two, 1, 4, 10000.0, 0)
+    tgot: list[float] = to_list_f(tr)
+    near("rope row 1 uses pos 1 (a)", tgot[4], 0.5403023058681398, 1.0e-15)
+    near("rope row 1 uses pos 1 (c)", tgot[6], 0.8414709848078965, 1.0e-15)
+    near("rope row 0 unchanged", tgot[0], 5.0, 0.0)
+    tr.close()
+    two.close()
+    # Relative-position property: <R_m q, R_n k> depends only on m - n,
+    # and the rotation preserves the norm.
+    qv: list[float] = [0.7, -1.3, 0.25, 2.0]
+    kv: list[float] = [-0.4, 0.9, 1.6, -0.2]
+    d1: float = rope_dot(be, qv, kv, 5, 3)
+    d2: float = rope_dot(be, qv, kv, 2, 0)
+    d3: float = rope_dot(be, qv, kv, 9, 7)
+    near("rope relative position (5,3) == (2,0)", d1, d2, 1.0e-12)
+    near("rope relative position (9,7) == (2,0)", d3, d2, 1.0e-12)
+    n0: float = rope_dot(be, qv, qv, 0, 0)
+    n1: float = rope_dot(be, qv, qv, 6, 6)
+    near("rope preserves the norm", n1, n0, 1.0e-12)
+
+
+def rope_dot(be: CpuReferenceBackend, qv: list[float], kv: list[float], m: int, n: int) -> float:
+    q: TensorDesc = f64_tensor(1, 4, qv)
+    k: TensorDesc = f64_tensor(1, 4, kv)
+    rq: TensorDesc = rope(be, q, 1, 4, 10000.0, m)
+    rk: TensorDesc = rope(be, k, 1, 4, 10000.0, n)
+    a: list[float] = to_list_f(rq)
+    b: list[float] = to_list_f(rk)
+    s: float = 0.0
+    for i in range(4):
+        s = s + a[i] * b[i]
+    rq.close()
+    rk.close()
+    q.close()
+    k.close()
+    return s
+
+
+# ---- attention ------------------------------------------------------------
+# H=2, KV=1, hd=2, T=2. k=[[0,0],[1,0]], v=[[4,0],[0,8]].
+# t=0 (causal) sees only j=0: both heads -> v0 = [4,0].
+# t=1 head 0: q=[sqrt2*ln3, 0], scores/sqrt2 = [0, ln3] -> p=[1/4,3/4] -> [1, 6].
+# t=1 head 1: q=[0, 5], scores [0, 0] -> p=[1/2,1/2] -> [2, 4].
+def test_attention(be: CpuReferenceBackend) -> None:
+    a: float = math.sqrt(2.0) * 1.0986122886681098
+    qv: list[float] = [0.3, -0.7, 1.1, 0.2, a, 0.0, 0.0, 5.0]
+    q: TensorDesc = f64_tensor(2, 4, qv)
+    kl: list[float] = [0.0, 0.0, 1.0, 0.0]
+    k: TensorDesc = f64_tensor(2, 2, kl)
+    vl: list[float] = [4.0, 0.0, 0.0, 8.0]
+    v: TensorDesc = f64_tensor(2, 2, vl)
+    o: TensorDesc = attention(be, q, k, v, 2, 1, 2)
+    got: list[float] = to_list_f(o)
+    want: list[float] = [4.0, 0.0, 4.0, 0.0, 1.0, 6.0, 2.0, 4.0]
+    all_near("gqa attention hand values (H2 KV1)", got, want, 1.0e-14)
+    o.close()
+    q.close()
+    k.close()
+    v.close()
+    # Head -> KV head mapping: H=2, hd=1, equal scores at t=1 -> mean of v rows.
+    q2v: list[float] = [1.0, 1.0, 0.0, 0.0]
+    q2: TensorDesc = f64_tensor(2, 2, q2v)
+    k2v: list[float] = [3.0, -1.0, 2.0, 7.0]
+    k2: TensorDesc = f64_tensor(2, 2, k2v)
+    v2v: list[float] = [10.0, 100.0, 20.0, 200.0]
+    v2: TensorDesc = f64_tensor(2, 2, v2v)
+    mha: TensorDesc = attention(be, q2, k2, v2, 2, 2, 1)
+    mgot: list[float] = to_list_f(mha)
+    mwant: list[float] = [10.0, 100.0, 15.0, 150.0]
+    all_near("mha (KV=H): head 1 reads kv head 1", mgot, mwant, 1.0e-13)
+    mha.close()
+    k1v: list[float] = [3.0, 2.0]
+    k1: TensorDesc = f64_tensor(2, 1, k1v)
+    v1v: list[float] = [10.0, 20.0]
+    v1: TensorDesc = f64_tensor(2, 1, v1v)
+    mqa: TensorDesc = attention(be, q2, k1, v1, 2, 1, 1)
+    qgot: list[float] = to_list_f(mqa)
+    qwant: list[float] = [10.0, 10.0, 15.0, 15.0]
+    all_near("gqa (KV=1): both heads read kv head 0", qgot, qwant, 1.0e-13)
+    mqa.close()
+    q2.close()
+    k2.close()
+    v2.close()
+    k1.close()
+    v1.close()
+    # GQA equals MHA with each K/V head repeated group times (H=4, KV=2, hd=2, T=3).
+    gq: list[float] = [0.5, -1.0, 0.25, 0.75, -0.6, 0.1, 1.2, -0.3,
+                       0.9, 0.4, -0.8, 0.6, 0.2, -0.5, 0.7, 1.1,
+                       -0.2, 0.3, 0.6, -0.9, 1.4, 0.8, -1.1, 0.05]
+    gk: list[float] = [0.3, -0.2, 1.0, 0.5, -0.7, 0.9, 0.1, -0.4, 0.6, 0.6, -1.2, 0.3]
+    gvv: list[float] = [1.0, 2.0, -3.0, 0.5, 4.0, -1.0, 2.5, 0.0, -2.0, 3.0, 1.5, -0.5]
+    rk: list[float] = []
+    rv: list[float] = []
+    for t in range(3):
+        for h in range(4):
+            kvh: int = h // 2
+            for i in range(2):
+                rk.append(gk[t * 4 + kvh * 2 + i])
+                rv.append(gvv[t * 4 + kvh * 2 + i])
+    tq: TensorDesc = f64_tensor(3, 8, gq)
+    tk: TensorDesc = f64_tensor(3, 4, gk)
+    tvv: TensorDesc = f64_tensor(3, 4, gvv)
+    tkr: TensorDesc = f64_tensor(3, 8, rk)
+    tvr: TensorDesc = f64_tensor(3, 8, rv)
+    og: TensorDesc = attention(be, tq, tk, tvv, 4, 2, 2)
+    om: TensorDesc = attention(be, tq, tkr, tvr, 4, 4, 2)
+    ga: list[float] = to_list_f(og)
+    ma: list[float] = to_list_f(om)
+    all_near("gqa(H4,KV2) == mha with repeated kv heads", ga, ma, 0.0)
+    og.close()
+    om.close()
+    tq.close()
+    tk.close()
+    tvv.close()
+    tkr.close()
+    tvr.close()
+
+
+# ---- gated MLP ------------------------------------------------------------
+# gate=I, up=[[2,0],[0,1]], down=[[1,1],[0,1]].
+# x=[1,0]:  silu(1)=0.7310585786300049, up=[2,0] -> m=[1.4621171572600098, 0] -> y=[m0, 0].
+# x=[-1,2]: silu(-1)=-0.2689414213699951, silu(2)=2*0.8807970779778823=1.7615941559557646,
+#           up=[-2,2] -> m=[0.5378828427399902, 3.5231883119115292] -> y=[m0+m1, m1].
+def test_mlp(be: CpuReferenceBackend) -> None:
+    xv: list[float] = [1.0, 0.0, -1.0, 2.0]
+    x: TensorDesc = f64_tensor(2, 2, xv)
+    gl: list[float] = [1.0, 0.0, 0.0, 1.0]
+    g: TensorDesc = f64_tensor(2, 2, gl)
+    ul: list[float] = [2.0, 0.0, 0.0, 1.0]
+    u: TensorDesc = f64_tensor(2, 2, ul)
+    dl: list[float] = [1.0, 1.0, 0.0, 1.0]
+    d: TensorDesc = f64_tensor(2, 2, dl)
+    y: TensorDesc = gated_mlp(be, x, g, u, d)
+    got: list[float] = to_list_f(y)
+    want: list[float] = [1.4621171572600098, 0.0, 4.0610711546515194, 3.5231883119115292]
+    all_near("gated mlp hand values", got, want, 1.0e-14)
+    y.close()
+    x.close()
+    g.close()
+    u.close()
+    d.close()
+
+
+# ---- full model against the independent .NET reference --------------------
+def expected(data: list[int], idx: SafetensorsIndex, name: str) -> list[float]:
+    t: TensorDesc = load_tensor(data, idx, idx.find(name), "test.expected")
+    out: list[float] = to_list_f(t)
+    t.close()
+    return out
+
+
+def tokens4() -> list[int]:
+    out: list[int] = [3, 0, 7, 3]
+    return out
+
+
+def test_model() -> None:
+    base_t: int = live_tensor_count()
+    base_b: int = live_buffer_count()
+    c: ModelConfig = tiny_config()
+    mtext: list[int] = read_file_bounded(MANIFEST, 65536)
+    m: ModelManifest = parse_manifest_json(mtext)
+    data: list[int] = read_file_bounded(WEIGHTS, 1048576)
+    edata: list[int] = read_file_bounded(EXPECTED, 1048576)
+    lim: Limits = Limits()
+    eidx: SafetensorsIndex = parse(edata, lim)
+    model: TransformerModel = load_model(c, m, data, "test.model")
+    check("model loaded 21 weights", len(model.weights) == weight_count(c) and weight_count(c) == 21)
+    check("weights are f32", model.weights[W_EMBED].dtype == "f32")
+    toks: list[int] = tokens4()
+    # Layer-0 taps.
+    x: TensorDesc = model.embed_tokens(toks)
+    n1: TensorDesc = rmsnorm(x, model.weights[W_GLOBAL + L_IN_NORM], c.norm_eps)
+    got_n1: list[float] = to_list_f(n1)
+    want_n1: list[float] = expected(edata, eidx, "l0_norm")
+    d_n1: float = all_near("layer0 rmsnorm vs reference", got_n1, want_n1, F32_TOL)
+    q0: TensorDesc = linear(model.backend, n1, model.weights[W_GLOBAL + L_Q])
+    k0: TensorDesc = linear(model.backend, n1, model.weights[W_GLOBAL + L_K])
+    v0: TensorDesc = linear(model.backend, n1, model.weights[W_GLOBAL + L_V])
+    q: TensorDesc = rope(model.backend, q0, 2, 4, c.rope_theta, 0)
+    k: TensorDesc = rope(model.backend, k0, 1, 4, c.rope_theta, 0)
+    a: TensorDesc = attention(model.backend, q, k, v0, 2, 1, 4)
+    got_a: list[float] = to_list_f(a)
+    want_a: list[float] = expected(edata, eidx, "l0_attn")
+    d_a: float = all_near("layer0 attention (pre o_proj) vs reference", got_a, want_a, F32_TOL)
+    l0: TensorDesc = model.layer_forward(0, x)
+    got_l0: list[float] = to_list_f(l0)
+    want_l0: list[float] = expected(edata, eidx, "l0_out")
+    d_l0: float = all_near("layer0 output vs reference", got_l0, want_l0, F32_TOL)
+    for tt in [n1, q0, k0, v0, q, k, a, l0, x]:
+        tt.close()
+    # Full forward to logits.
+    lg: TensorDesc = model.forward(toks)
+    check("logits shape [4,16]", lg.shape[0] == 4 and lg.shape[1] == 16)
+    got: list[float] = to_list_f(lg)
+    want: list[float] = expected(edata, eidx, "logits")
+    d_lg: float = all_near("logits vs independent reference", got, want, F32_TOL)
+    print("max abs diff: l0_norm", d_n1, "l0_attn", d_a, "l0_out", d_l0, "logits", d_lg)
+    print("logits[0,0..3]", got[0], got[1], got[2], got[3], "reference", want[0], want[1], want[2], want[3])
+    # Causality: the first 3 rows do not depend on token 4.
+    t3: list[int] = [3, 0, 7]
+    lg3: TensorDesc = model.forward(t3)
+    got3: list[float] = to_list_f(lg3)
+    prefix: list[float] = []
+    for i in range(48):
+        prefix.append(got[i])
+    all_near("causal: logits of a prefix are unchanged", got3, prefix, 0.0)
+    lg3.close()
+    lg.close()
+    bad: list[int] = [3, 16]
+    forward_err("token id out of range", model, bad, "INVALID_INPUT", "token.range")
+    empty: list[int] = []
+    forward_err("empty sequence", model, empty, "INVALID_INPUT", "tokens.empty")
+    long: list[int] = []
+    for i2 in range(9):
+        long.append(1)
+    forward_err("longer than max_context", model, long, "INVALID_INPUT", "tokens.context")
+    model.close()
+    check("no tensor leaked after model.close()", live_tensor_count() == base_t)
+    check("no buffer leaked after model.close()", live_buffer_count() == base_b)
+    forward_err("forward after close", model, toks, "RESOURCE_CLOSED", "model.closed")
+    # Load failures leave nothing allocated.
+    data[len(data) - 1] = data[len(data) - 1] ^ 1
+    load_err("flipped weight bit", c, m, data, "DIGEST_FAILED", "weights")
+    data[len(data) - 1] = data[len(data) - 1] ^ 1
+    c15: ModelConfig = make_config(2, 8, 2, 1, 4, 12, 15, 8, 10000.0, 0.00001)
+    load_err("config vocab differs from manifest", c15, m, data, "INVALID_INPUT", "manifest.dims")
+    c10: ModelConfig = make_config(2, 8, 2, 1, 4, 10, 16, 8, 10000.0, 0.00001)
+    load_err("wrong ffn_dim", c10, m, data, "INVALID_INPUT", "weights.shape")
+    check("failed loads leak no tensor", live_tensor_count() == base_t)
+
+
+def main() -> None:
+    be: CpuReferenceBackend = CpuReferenceBackend()
+    test_config()
+    test_smath()
+    test_linear(be)
+    test_rmsnorm()
+    test_rope(be)
+    test_attention(be)
+    test_mlp(be)
+    test_model()
+    print("transformer tests: passed", passed[0], "failed", failed[0])
+    if failed[0] > 0:
+        raise SystemExit(1)
+
+
+main()

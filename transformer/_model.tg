@@ -1,0 +1,279 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+"""Decoder model: weight loading through tigr_modelio and the forward pass to logits.
+
+Forward only. There is no backward pass, no gradient and no KV cache here:
+gradients wait for tigr_nn autograd (F06) and the KV cache is task I02.
+
+Weights use the HF Llama tensor names, in [out, in] (nn.Linear) layout:
+  model.embed_tokens.weight                      [V, D]
+  model.layers.{i}.input_layernorm.weight        [D]
+  model.layers.{i}.self_attn.q_proj.weight       [H*hd, D]
+  model.layers.{i}.self_attn.k_proj.weight       [KV*hd, D]
+  model.layers.{i}.self_attn.v_proj.weight       [KV*hd, D]
+  model.layers.{i}.self_attn.o_proj.weight       [D, H*hd]
+  model.layers.{i}.post_attention_layernorm.weight [D]
+  model.layers.{i}.mlp.gate_proj.weight          [F, D]
+  model.layers.{i}.mlp.up_proj.weight            [F, D]
+  model.layers.{i}.mlp.down_proj.weight          [D, F]
+  model.norm.weight                              [D]
+  lm_head.weight                                 [V, D]   (untied)
+
+Layer i: h = x + o_proj(attn(rope(q_proj(n)), rope(k_proj(n)), v_proj(n))) with
+n = rmsnorm(x); x' = h + down(silu(gate(m)) * up(m)) with m = rmsnorm(h).
+Logits = lm_head(rmsnorm(x_L))."""
+
+from tensor import TensorError, TensorDesc
+from compute import CpuReferenceBackend
+from tigr_modelio import ModelManifest, SafetensorsIndex, check_loadable, verify_weights, load_tensor
+from ._config import ModelConfig, ModelDims, validate_config, copy_config
+from ._ops import linear, add_t, rmsnorm, rope, attention, gated_mlp, embed
+
+# Weight slots: three global tensors, then 9 per layer.
+W_EMBED: int = 0
+W_FINAL_NORM: int = 1
+W_LM_HEAD: int = 2
+W_GLOBAL: int = 3
+W_PER_LAYER: int = 9
+L_IN_NORM: int = 0
+L_Q: int = 1
+L_K: int = 2
+L_V: int = 3
+L_O: int = 4
+L_POST_NORM: int = 5
+L_GATE: int = 6
+L_UP: int = 7
+L_DOWN: int = 8
+
+
+def weight_name(slot: int) -> str:
+    """Return the safetensors tensor name stored in a weight slot."""
+    if slot == W_EMBED:
+        return "model.embed_tokens.weight"
+    if slot == W_FINAL_NORM:
+        return "model.norm.weight"
+    if slot == W_LM_HEAD:
+        return "lm_head.weight"
+    layer: int = (slot - W_GLOBAL) // W_PER_LAYER
+    part: int = (slot - W_GLOBAL) % W_PER_LAYER
+    p: str = "model.layers." + str(layer) + "."
+    if part == L_IN_NORM:
+        return p + "input_layernorm.weight"
+    if part == L_Q:
+        return p + "self_attn.q_proj.weight"
+    if part == L_K:
+        return p + "self_attn.k_proj.weight"
+    if part == L_V:
+        return p + "self_attn.v_proj.weight"
+    if part == L_O:
+        return p + "self_attn.o_proj.weight"
+    if part == L_POST_NORM:
+        return p + "post_attention_layernorm.weight"
+    if part == L_GATE:
+        return p + "mlp.gate_proj.weight"
+    if part == L_UP:
+        return p + "mlp.up_proj.weight"
+    return p + "mlp.down_proj.weight"
+
+
+def weight_shape(c: ModelConfig, slot: int) -> list[int]:
+    """Return the expected shape of a weight slot for config c."""
+    d: ModelDims = c.dims
+    out: list[int] = []
+    if slot == W_EMBED or slot == W_LM_HEAD:
+        out.append(d.vocab_size)
+        out.append(d.d_model)
+        return out
+    if slot == W_FINAL_NORM:
+        out.append(d.d_model)
+        return out
+    part: int = (slot - W_GLOBAL) % W_PER_LAYER
+    if part == L_IN_NORM or part == L_POST_NORM:
+        out.append(d.d_model)
+    elif part == L_Q:
+        out.append(c.q_width())
+        out.append(d.d_model)
+    elif part == L_K or part == L_V:
+        out.append(c.kv_width())
+        out.append(d.d_model)
+    elif part == L_O:
+        out.append(d.d_model)
+        out.append(c.q_width())
+    elif part == L_GATE or part == L_UP:
+        out.append(d.ffn_dim)
+        out.append(d.d_model)
+    else:
+        out.append(d.d_model)
+        out.append(d.ffn_dim)
+    return out
+
+
+def weight_count(c: ModelConfig) -> int:
+    """Return the number of weight tensors the config needs."""
+    return W_GLOBAL + W_PER_LAYER * c.dims.n_layers
+
+
+def _same_ints(a: list[int], b: list[int]) -> bool:
+    if len(a) != len(b):
+        return False
+    for i in range(len(a)):
+        if a[i] != b[i]:
+            return False
+    return True
+
+
+def check_weights_index(c: ModelConfig, idx: SafetensorsIndex) -> None:
+    """Check that the file holds exactly the config's tensors, with the expected
+    shapes and one float dtype, before anything is allocated.
+
+    Missing name: INVALID_INPUT/weights.missing; wrong shape:
+    INVALID_INPUT/weights.shape; extra tensors: INVALID_INPUT/weights.unexpected;
+    mixed or non-float dtypes: UNSUPPORTED/weights.dtype."""
+    n: int = weight_count(c)
+    dtype0: str = ""
+    for s in range(n):
+        name: str = weight_name(s)
+        i: int = idx.find(name)
+        if i < 0:
+            raise TensorError("INVALID_INPUT", "weights.missing", "a required weight tensor is missing")
+        want: list[int] = weight_shape(c, s)
+        got: list[int] = idx.shape_of(i)
+        if not _same_ints(want, got):
+            raise TensorError("INVALID_INPUT", "weights.shape", "a weight tensor has the wrong shape")
+        dt: str = idx.dtypes[i]
+        if dt != "f32" and dt != "f64":
+            raise TensorError("UNSUPPORTED", "weights.dtype", "weights must be f32 or f64")
+        if s == 0:
+            dtype0 = dt
+        elif dt != dtype0:
+            raise TensorError("UNSUPPORTED", "weights.dtype", "all weights must share one dtype")
+    if idx.count() != n:
+        raise TensorError("INVALID_INPUT", "weights.unexpected", "the file holds tensors the config does not use")
+
+
+class TransformerModel:
+    """A loaded decoder (forward only). Call close() to release every weight.
+
+    4 fields (DaoMai 0.2.36 --strict leak gap 2 needs <= 8 when a field is a class)."""
+
+    config: ModelConfig
+    weights: list[TensorDesc]
+    backend: CpuReferenceBackend
+    closed: bool
+
+    def __init__(self, config: ModelConfig) -> None:
+        validate_config(config)
+        self.config = config
+        self.weights = []
+        self.backend = CpuReferenceBackend()
+        self.closed = False
+
+    def _check(self) -> None:
+        if self.closed:
+            raise TensorError("RESOURCE_CLOSED", "model.closed", "model is closed")
+        if len(self.weights) != weight_count(self.config):
+            raise TensorError("INVALID_INPUT", "weights.missing", "model weights are not loaded")
+
+    def layer_slot(self, layer: int, part: int) -> int:
+        """Return the weight slot of part L_* in layer."""
+        return W_GLOBAL + layer * W_PER_LAYER + part
+
+    def embed_tokens(self, tokens: list[int]) -> TensorDesc:
+        """Return the embeddings [T, D] of tokens (T <= max_context)."""
+        self._check()
+        if len(tokens) > self.config.dims.max_context:
+            raise TensorError("INVALID_INPUT", "tokens.context", "sequence longer than max_context")
+        return embed(self.weights[W_EMBED], tokens)
+
+    def attention_block(self, layer: int, n: TensorDesc) -> TensorDesc:
+        """Return o_proj(attention(rope(q), rope(k), v)) for the normed input n: [T, D]."""
+        c: ModelConfig = self.config
+        b: int = W_GLOBAL + layer * W_PER_LAYER
+        q0: TensorDesc = linear(self.backend, n, self.weights[b + L_Q])
+        k0: TensorDesc = linear(self.backend, n, self.weights[b + L_K])
+        v: TensorDesc = linear(self.backend, n, self.weights[b + L_V])
+        q: TensorDesc = rope(self.backend, q0, c.dims.n_heads, c.dims.head_dim, c.rope_theta, 0)
+        k: TensorDesc = rope(self.backend, k0, c.dims.n_kv_heads, c.dims.head_dim, c.rope_theta, 0)
+        a: TensorDesc = attention(self.backend, q, k, v, c.dims.n_heads, c.dims.n_kv_heads, c.dims.head_dim)
+        o: TensorDesc = linear(self.backend, a, self.weights[b + L_O])
+        q0.close()
+        k0.close()
+        v.close()
+        q.close()
+        k.close()
+        a.close()
+        return o
+
+    def layer_forward(self, layer: int, x: TensorDesc) -> TensorDesc:
+        """Return the residual stream after decoder layer `layer` for x: [T, D]."""
+        self._check()
+        if layer < 0 or layer >= self.config.dims.n_layers:
+            raise TensorError("INVALID_INPUT", "index.range", "layer out of range")
+        b: int = W_GLOBAL + layer * W_PER_LAYER
+        eps: float = self.config.norm_eps
+        n1: TensorDesc = rmsnorm(x, self.weights[b + L_IN_NORM], eps)
+        ao: TensorDesc = self.attention_block(layer, n1)
+        h: TensorDesc = add_t(self.backend, x, ao)
+        n2: TensorDesc = rmsnorm(h, self.weights[b + L_POST_NORM], eps)
+        mo: TensorDesc = gated_mlp(self.backend, n2, self.weights[b + L_GATE], self.weights[b + L_UP],
+                                   self.weights[b + L_DOWN])
+        out: TensorDesc = add_t(self.backend, h, mo)
+        n1.close()
+        ao.close()
+        h.close()
+        n2.close()
+        mo.close()
+        return out
+
+    def head(self, x: TensorDesc) -> TensorDesc:
+        """Return logits [T, V] = lm_head(rmsnorm(x, model.norm))."""
+        self._check()
+        fn: TensorDesc = rmsnorm(x, self.weights[W_FINAL_NORM], self.config.norm_eps)
+        logits: TensorDesc = linear(self.backend, fn, self.weights[W_LM_HEAD])
+        fn.close()
+        return logits
+
+    def forward(self, tokens: list[int]) -> TensorDesc:
+        """Run the full decoder on tokens (positions 0..T-1) and return logits [T, V].
+
+        The caller owns the logits tensor and must close() it. Every
+        intermediate tensor is closed before this returns."""
+        x: TensorDesc = self.embed_tokens(tokens)
+        for layer in range(self.config.dims.n_layers):
+            nx: TensorDesc = self.layer_forward(layer, x)
+            x.close()
+            x = nx
+        logits: TensorDesc = self.head(x)
+        x.close()
+        return logits
+
+    def close(self) -> None:
+        """Close every weight tensor. Idempotent."""
+        for t in self.weights:
+            t.close()
+        self.closed = True
+
+
+def load_model(c: ModelConfig, m: ModelManifest, data: list[int], owner_id: str) -> TransformerModel:
+    """Verify the weights file against the manifest and load it into a model.
+
+    Order: config valid; manifest dims equal the config; tigr_modelio
+    check_loadable and verify_weights (byte length, SHA-256, header, dtypes);
+    check_weights_index (names, shapes, dtype); then load_tensor per slot. No
+    weight is allocated before every check has passed."""
+    validate_config(c)
+    d: ModelDims = c.dims
+    if m.dims_layers != d.n_layers or m.dims_hidden != d.d_model or m.dims_heads != d.n_heads:
+        raise TensorError("INVALID_INPUT", "manifest.dims", "manifest dims differ from the config")
+    if m.dims_kv_heads != d.n_kv_heads or m.dims_head_dim != d.head_dim or m.dims_vocab != d.vocab_size:
+        raise TensorError("INVALID_INPUT", "manifest.dims", "manifest dims differ from the config")
+    check_loadable(m)
+    idx: SafetensorsIndex = verify_weights(m, data)
+    check_weights_index(c, idx)
+    own: ModelConfig = copy_config(c)
+    model: TransformerModel = TransformerModel(own)
+    for s in range(weight_count(c)):
+        name: str = weight_name(s)
+        i: int = idx.find(name)
+        t: TensorDesc = load_tensor(data, idx, i, owner_id)
+        model.weights.append(t)
+    return model
