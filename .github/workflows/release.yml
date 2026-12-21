@@ -1,8 +1,12 @@
 name: Module release
 
 on:
-  push:
-    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Version tag to package and publish
+        required: true
+        type: string
 
 permissions:
   contents: write
@@ -12,26 +16,29 @@ jobs:
     runs-on: ubuntu-latest
     env:
       GH_TOKEN: ${{ github.token }}
+      RELEASE_TAG: ${{ inputs.tag }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ inputs.tag }}
       - name: Build and validate the stored ZIP
         shell: pwsh
         run: |
           $name = $env:GITHUB_REPOSITORY.Split('/')[1]
           $tool = Join-Path $env:RUNNER_TEMP 'pack-module.ps1'
-          $zip = Join-Path $env:RUNNER_TEMP "$name-$env:GITHUB_REF_NAME.zip"
+          $zip = Join-Path $env:RUNNER_TEMP "$name-$env:RELEASE_TAG.zip"
           Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/conkiubebong/Tigr/2ecbbe027d2ebbed28fb2bc3f9537d664731f4d8/module/ci/pack-module.ps1' -OutFile $tool
           if ((Get-FileHash -LiteralPath $tool -Algorithm SHA256).Hash -ne '5F7A6516A117CC6E234A3C64754DE7FAE5BE2D075A8C0E3DC6BE58B12B4C8C3D') {
               throw 'Module packer digest differs'
           }
-          & $tool -Repo . -Rev HEAD -Tag $env:GITHUB_REF_NAME -Out $zip
+          & $tool -Repo . -Rev HEAD -Tag $env:RELEASE_TAG -Out $zip
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Publish and verify the GitHub asset
         shell: bash
         run: |
           set -euo pipefail
           name="${GITHUB_REPOSITORY#*/}"
-          tag="$GITHUB_REF_NAME"
+          tag="$RELEASE_TAG"
           asset="$name-$tag.zip"
           sha="$(jq -er --arg tag "$tag" '.versions[$tag].sha256' update.json)"
           notes="$(jq -er .description update.json)"
@@ -58,5 +65,5 @@ jobs:
           export DAOMAI_GITHUB_AUTH="Authorization: Bearer $GH_TOKEN"
           cd "$project"
           name="${GITHUB_REPOSITORY#*/}"
-          "$daomai" install -y "$name-${GITHUB_REF_NAME#v}"
+          "$daomai" install -y "$name-${RELEASE_TAG#v}"
           test -s tigr.modules.lock
