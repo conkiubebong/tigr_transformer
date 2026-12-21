@@ -1,6 +1,15 @@
 # tigr_transformer
 
-Local Tigr module for one Llama-style decoder with CPU scalar FP32/FP64 logits, grouped-query attention, RoPE, RMSNorm and a gated MLP. Imports use `transformer`. The `update.json` metadata is a draft for this source checkout. The published-version and target lists are empty.
+## Package install
+
+```sh
+daomai install tigr_tensor-0.1.0 tigr_compute-0.1.0 tigr_sha256-0.4.0 tigr_modelio-0.1.0 tigr_transformer-0.1.0
+```
+
+Use DaoMai 0.2.36 for the verified source and native x64 smoke checks. Set
+DAOMAI_GITHUB_AUTH to a GitHub Authorization header for the private packages.
+
+Tigr module for one Llama-style decoder with CPU scalar FP32/FP64 logits, grouped-query attention, RoPE, RMSNorm and a gated MLP. Imports use `transformer`.
 
 ## Source consumer
 

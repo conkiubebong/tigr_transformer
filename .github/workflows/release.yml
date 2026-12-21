@@ -1,0 +1,62 @@
+name: Module release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and validate the stored ZIP
+        shell: pwsh
+        run: |
+          $name = $env:GITHUB_REPOSITORY.Split('/')[1]
+          $tool = Join-Path $env:RUNNER_TEMP 'pack-module.ps1'
+          $zip = Join-Path $env:RUNNER_TEMP "$name-$env:GITHUB_REF_NAME.zip"
+          Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/conkiubebong/Tigr/2ecbbe027d2ebbed28fb2bc3f9537d664731f4d8/module/ci/pack-module.ps1' -OutFile $tool
+          if ((Get-FileHash -LiteralPath $tool -Algorithm SHA256).Hash -ne '5F7A6516A117CC6E234A3C64754DE7FAE5BE2D075A8C0E3DC6BE58B12B4C8C3D') {
+              throw 'Module packer digest differs'
+          }
+          & $tool -Repo . -Rev HEAD -Tag $env:GITHUB_REF_NAME -Out $zip
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Publish and verify the GitHub asset
+        shell: bash
+        run: |
+          set -euo pipefail
+          name="${GITHUB_REPOSITORY#*/}"
+          tag="$GITHUB_REF_NAME"
+          asset="$name-$tag.zip"
+          sha="$(jq -er --arg tag "$tag" '.versions[$tag].sha256' update.json)"
+          notes="$(jq -er .description update.json)"
+          if ! gh release view "$tag" >/dev/null 2>&1; then
+            gh release create "$tag" "$RUNNER_TEMP/$asset" --verify-tag --title "$name $tag" --notes "$notes"
+          fi
+          downloaded="$(mktemp -d)"
+          gh release download "$tag" --pattern "$asset" --dir "$downloaded"
+          printf '%s  %s\n' "$sha" "$downloaded/$asset" | sha256sum --check
+          digest="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" --jq ".assets[] | select(.name == \"$asset\") | .digest")"
+          test "$digest" = "sha256:$sha"
+      - name: Check the authenticated DaoMai installer
+        shell: bash
+        run: |
+          set -euo pipefail
+          bundle="$(mktemp -d)"
+          gh release download v0.2.29 --repo conkiubebong/Tigr \
+            --pattern 'tigr-v0.2.29-linux-x64.tar.gz' --pattern SHA256SUMS --dir "$bundle"
+          (cd "$bundle" && grep ' tigr-v0.2.29-linux-x64.tar.gz$' SHA256SUMS | sha256sum --check)
+          tar -xzf "$bundle/tigr-v0.2.29-linux-x64.tar.gz" -C "$bundle"
+          daomai="$(find "$bundle" -name daomai -type f -print -quit)"
+          test -x "$daomai"
+          project="$(mktemp -d)"
+          export DAOMAI_GITHUB_AUTH="Authorization: Bearer $GH_TOKEN"
+          cd "$project"
+          name="${GITHUB_REPOSITORY#*/}"
+          "$daomai" install -y "$name-${GITHUB_REF_NAME#v}"
+          test -s tigr.modules.lock
