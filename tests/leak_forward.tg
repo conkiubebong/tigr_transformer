@@ -1,0 +1,36 @@
+# Leak gate for the forward pass: load the tiny decoder once, run N full forwards.
+# Build with --strict --mem-stats; `live` at exit must not grow with N.
+#   leak_forward.exe N      (run from the repository root)
+import sys
+from tensor import TensorDesc, to_list_f, live_tensor_count, live_buffer_count
+from tigr_modelio import ModelManifest, parse_manifest_json, read_file_bounded
+from transformer import ModelConfig, make_config, TransformerModel, load_model
+
+
+def run(n: int) -> float:
+    c: ModelConfig = make_config(2, 8, 2, 1, 4, 12, 16, 8, 10000.0, 0.00001)
+    mtext: list[int] = read_file_bounded("tests/fixtures/manifest_tiny.json", 65536)
+    m: ModelManifest = parse_manifest_json(mtext)
+    data: list[int] = read_file_bounded("tests/fixtures/tiny_decoder.safetensors", 1048576)
+    model: TransformerModel = load_model(c, m, data, "leak.model")
+    toks: list[int] = [3, 0, 7, 3]
+    total: float = 0.0
+    for i in range(n):
+        lg: TensorDesc = model.forward(toks)
+        vals: list[float] = to_list_f(lg)
+        total = total + vals[0]
+        lg.close()
+    model.close()
+    return total
+
+
+def main() -> None:
+    argv: list[str] = sys.argv
+    n: int = 1
+    if len(argv) > 1:
+        n = int(argv[1])
+    total: float = run(n)
+    print("forwards", n, "checksum", total, "open_tensors", live_tensor_count(), "open_buffers", live_buffer_count())
+
+
+main()

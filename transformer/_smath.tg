@@ -7,9 +7,11 @@ refuse them too ("fcall of a function that was not imported"). `math.sqrt`,
 `math.floor` and `**` work on every target. So exp/sin/cos are computed here
 with plain float arithmetic: argument reduction plus a Taylor series.
 
-Accuracy (checked against the C library through a native-only probe, see the
-I01 report): exp within ~2 ulp on [-50, 50]; sin/cos within ~1e-15 absolute for
-|x| <= 1e4. Plain scalar loops, no acceleration."""
+Accuracy, measured against the C library in a native-only windows-x64 probe
+(TigrClusterAI work/discovery/probes-i01/smath_vs_libm.tg): exp max relative
+error 6.8e-16 on [-50, 50]; sin/cos max absolute error 9.1e-13 on [-1e4, 1e4]
+(the error grows with |x| through the 2*pi reduction; RoPE angles here are at
+most MAX_CONTEXT = 128). Plain scalar loops, no acceleration."""
 
 import math
 
