@@ -182,6 +182,10 @@ def rmsnorm(x: TensorDesc, weight: TensorDesc, eps: float) -> TensorDesc:
     _require_dim(weight.shape[0], d, "shape.mismatch")
     if eps != eps or eps <= 0.0:
         raise TensorError("INVALID_INPUT", "config.norm_eps", "norm_eps must be > 0")
+    return _rmsnorm_rows(x, weight, eps, d)
+
+
+def _rmsnorm_rows(x: TensorDesc, weight: TensorDesc, eps: float, d: int) -> TensorDesc:
     vec: list[int] = shape1(d)
     y: TensorDesc = tensor_empty(x.dtype, x.shape, OWNER)
     s: TensorDesc = tensor_empty(x.dtype, vec, OWNER)
@@ -277,30 +281,30 @@ def rope(be: CpuReferenceBackend, x: TensorDesc, n_heads: int, head_dim: int, th
     return outs.pop()
 
 
-def _scores(be: CpuReferenceBackend, q: TensorDesc, k: TensorDesc, t: int, h: int, kh: int,
+def _scores(be: CpuReferenceBackend, q: TensorDesc, k: TensorDesc, t: int, end: int, h: int, kh: int,
             head_dim: int) -> list[float]:
     # q[t, head h] . k[j, kv head kh] for j = 0..t (causal), one plan, t+1 dots.
-    lim: PlanLimits = _limits(t + 1)
+    lim: PlanLimits = _limits(end)
     p: ExecutionPlan = ExecutionPlan("plan.transformer.scores", lim)
     vec: list[int] = shape1(head_dim)
     iq: int = p.declare_input(q.dtype, vec)
     keys: list[int] = []
-    for j in range(t + 1):
+    for j in range(end):
         keys.append(p.declare_input(k.dtype, vec))
-    for j2 in range(t + 1):
+    for j2 in range(end):
         p.dot(iq, keys[j2])
     p.seal()
     ins: list[TensorDesc] = []
     qv: TensorDesc = row_view(q, t, h * head_dim, head_dim)
     ins.append(qv)
-    for j3 in range(t + 1):
+    for j3 in range(end):
         kv: TensorDesc = row_view(k, j3, kh * head_dim, head_dim)
         ins.append(kv)
     outs: list[TensorDesc] = []
     r: ExecResult = be.submit(p, ins, outs)
     _close_all(ins)
     out: list[float] = []
-    for j4 in range(t + 1):
+    for j4 in range(end):
         out.append(r.scalars[j4])
     return out
 
@@ -376,13 +380,18 @@ def attention(be: CpuReferenceBackend, q: TensorDesc, k: TensorDesc, v: TensorDe
     _require_dim(v.shape[1], n_kv_heads * head_dim, "shape.mismatch")
     _require_dim(k.shape[0], n_t, "shape.mismatch")
     _require_dim(v.shape[0], n_t, "shape.mismatch")
+    return _attention_rows(be, q, k, v, n_heads, n_kv_heads, head_dim, 0)
+
+
+def _attention_rows(be: CpuReferenceBackend, q: TensorDesc, k: TensorDesc, v: TensorDesc, n_heads: int,
+                    n_kv_heads: int, head_dim: int, pos0: int) -> TensorDesc:
     group: int = n_heads // n_kv_heads
     scale: float = 1.0 / math.sqrt(float(head_dim))
     out: TensorDesc = tensor_empty(q.dtype, q.shape, OWNER)
-    for t in range(n_t):
+    for t in range(q.shape[0]):
         for h in range(n_heads):
             kh: int = h // group
-            raw: list[float] = _scores(be, q, k, t, h, kh, head_dim)
+            raw: list[float] = _scores(be, q, k, t, pos0 + t + 1, h, kh, head_dim)
             scaled: list[float] = []
             for s in raw:
                 scaled.append(s * scale)
@@ -436,6 +445,10 @@ def embed(table: TensorDesc, tokens: list[int]) -> TensorDesc:
     for tok in tokens:
         if tok < 0 or tok >= n_v:
             raise TensorError("INVALID_INPUT", "token.range", "token id outside the vocabulary")
+    return _embed_rows(table, tokens, d)
+
+
+def _embed_rows(table: TensorDesc, tokens: list[int], d: int) -> TensorDesc:
     xshape: list[int] = shape2(len(tokens), d)
     x: TensorDesc = tensor_empty(table.dtype, xshape, OWNER)
     for t in range(len(tokens)):

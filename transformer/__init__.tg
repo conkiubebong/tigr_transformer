@@ -6,8 +6,7 @@ attention and a gated SiLU MLP, built on tigr_tensor tensors and tigr_compute
 ExecutionPlans on the CPU scalar reference backend; weights load through
 tigr_modelio (safetensors + manifest + SHA-256).
 
-FORWARD ONLY: no backward pass or gradients (they wait for tigr_nn autograd),
-no KV cache (task I02), no sampling. CPU scalar only; no acceleration claimed."""
+CPU scalar inference includes a bounded KV cache and greedy token selection."""
 from ._smath import exp_f, sin_f, cos_f, silu_f, rsqrt_f
 from ._config import ModelDims, ModelConfig, make_config, validate_config, copy_config, config_from_manifest
 from ._config import MAX_CONTEXT, MAX_WIDTH, MAX_LAYERS
@@ -16,3 +15,5 @@ from ._ops import softmax_list, attention, silu_t, gated_mlp, embed
 from ._model import TransformerModel, load_model, check_weights_index, weight_name, weight_shape, weight_count
 from ._model import W_EMBED, W_FINAL_NORM, W_LM_HEAD, W_GLOBAL, W_PER_LAYER
 from ._model import L_IN_NORM, L_Q, L_K, L_V, L_O, L_POST_NORM, L_GATE, L_UP, L_DOWN
+from ._model import KVCache, MAX_CACHE_BYTES, greedy_token, sample_token
+from ._backward import DecoderGradient, decoder_vjp, MAX_VJP_TOKENS, MAX_VJP_WEIGHTS, MAX_VJP_NODES

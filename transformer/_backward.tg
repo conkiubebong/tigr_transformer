@@ -1,0 +1,290 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+"""Bounded scalar reference reverse-mode decoder, using f64 intermediates."""
+
+import math
+from tensor import TensorDesc, TensorError, to_list_f
+from ._config import ModelDims
+from ._model import TransformerModel, W_EMBED, W_FINAL_NORM, W_LM_HEAD
+from ._model import L_IN_NORM, L_Q, L_K, L_V, L_O, L_POST_NORM, L_GATE, L_UP, L_DOWN
+from ._ops import rope_angle
+from ._smath import exp_f, sin_f, cos_f, rsqrt_f
+
+MAX_VJP_TOKENS: int = 8
+MAX_VJP_WEIGHTS: int = 4096
+MAX_VJP_NODES: int = 250000
+
+
+class DecoderGradient:
+    """Flat logits and weight cotangents with offsets in model weight-slot order."""
+
+    logits: list[float]
+    weights: list[float]
+    offsets: list[int]
+
+    def __init__(self) -> None:
+        self.logits = []
+        self.weights = []
+        self.offsets = []
+
+
+class _Tape:
+    value: list[float]
+    left: list[int]
+    right: list[int]
+    dleft: list[float]
+    dright: list[float]
+
+    def __init__(self) -> None:
+        self.value = []
+        self.left = []
+        self.right = []
+        self.dleft = []
+        self.dright = []
+
+    def node(self, value: float, a: int, b: int, da: float, db: float) -> int:
+        i: int = len(self.value)
+        if i >= MAX_VJP_NODES:
+            raise TensorError("OVERFLOW", "gradient.tape", "reference derivative tape limit exceeded")
+        self.value.append(value)
+        self.left.append(a)
+        self.right.append(b)
+        self.dleft.append(da)
+        self.dright.append(db)
+        return i
+
+    def input(self, value: float) -> int:
+        return self.node(value, -1, -1, 0.0, 0.0)
+
+    def add(self, a: int, b: int) -> int:
+        return self.node(self.value[a] + self.value[b], a, b, 1.0, 1.0)
+
+    def mul(self, a: int, b: int) -> int:
+        return self.node(self.value[a] * self.value[b], a, b, self.value[b], self.value[a])
+
+    def scale(self, a: int, scalar: float) -> int:
+        return self.node(self.value[a] * scalar, a, -1, scalar, 0.0)
+
+    def exp_shifted(self, a: int, shift: float) -> int:
+        e: float = exp_f(self.value[a] - shift)
+        return self.node(e, a, -1, e, 0.0)
+
+    def div(self, a: int, b: int) -> int:
+        inv: float = 1.0 / self.value[b]
+        y: float = self.value[a] * inv
+        return self.node(y, a, b, inv, -y * inv)
+
+    def norm_factor(self, a: int, width: int, eps: float) -> int:
+        y: float = rsqrt_f(self.value[a] / float(width) + eps)
+        return self.node(y, a, -1, -0.5 * y * y * y / float(width), 0.0)
+
+    def silu(self, a: int) -> int:
+        x: float = self.value[a]
+        s: float = 0.0
+        if x >= 0.0:
+            s = 1.0 / (1.0 + exp_f(-x))
+        else:
+            e: float = exp_f(x)
+            s = e / (1.0 + e)
+        return self.node(x * s, a, -1, s + x * s * (1.0 - s), 0.0)
+
+
+def _linear(t: _Tape, x: list[int], ws: int, width: int, outputs: int) -> list[int]:
+    y: list[int] = []
+    for row in range(len(x) // width):
+        for j in range(outputs):
+            acc: int = t.input(0.0)
+            for i in range(width):
+                term: int = t.mul(x[row * width + i], ws + j * width + i)
+                acc = t.add(acc, term)
+            y.append(acc)
+    return y
+
+
+def _norm(t: _Tape, x: list[int], ws: int, width: int, eps: float) -> list[int]:
+    out: list[int] = []
+    for row in range(len(x) // width):
+        base: int = row * width
+        squares: int = t.input(0.0)
+        for j in range(width):
+            node: int = x[base + j]
+            square: int = t.mul(node, node)
+            squares = t.add(squares, square)
+        rms: int = t.norm_factor(squares, width, eps)
+        for i in range(width):
+            normalized: int = t.mul(x[base + i], rms)
+            out.append(t.mul(normalized, ws + i))
+    return out
+
+
+def _rotate(t: _Tape, x: list[int], heads: int, dim: int, theta: float) -> list[int]:
+    out: list[int] = []
+    width: int = heads * dim
+    half: int = dim // 2
+    for row in range(len(x) // width):
+        for head in range(heads):
+            base: int = row * width + head * dim
+            for i in range(dim):
+                angle: float = rope_angle(row, i % half, dim, theta)
+                partner: int = (i + half) % dim
+                sine: float = sin_f(angle)
+                if i < half:
+                    sine = -sine
+                aligned: int = t.scale(x[base + i], cos_f(angle))
+                rotated: int = t.scale(x[base + partner], sine)
+                out.append(t.add(aligned, rotated))
+    return out
+
+
+def _softmax(t: _Tape, raw: list[int]) -> list[int]:
+    largest: float = t.value[raw[0]]
+    for value in raw:
+        if t.value[value] > largest:
+            largest = t.value[value]
+    exponentials: list[int] = []
+    total: int = t.input(0.0)
+    for item in raw:
+        e: int = t.exp_shifted(item, largest)
+        exponentials.append(e)
+        total = t.add(total, e)
+    out: list[int] = []
+    for exp_node in exponentials:
+        out.append(t.div(exp_node, total))
+    return out
+
+
+def _attention_head(t: _Tape, q: list[int], k: list[int], v: list[int], d: ModelDims,
+                    row: int, head: int, out: list[int]) -> None:
+    dim: int = d.head_dim
+    kvwidth: int = d.n_kv_heads * dim
+    qbase: int = row * d.n_heads * dim + head * dim
+    kbase: int = (head // (d.n_heads // d.n_kv_heads)) * dim
+    scale: float = 1.0 / math.sqrt(float(dim))
+    scores: list[int] = []
+    for key in range(row + 1):
+        dot: int = t.input(0.0)
+        for i in range(dim):
+            term: int = t.mul(q[qbase + i], k[key * kvwidth + kbase + i])
+            dot = t.add(dot, term)
+        scores.append(t.scale(dot, scale))
+    probs: list[int] = _softmax(t, scores)
+    for j in range(dim):
+        mix: int = t.input(0.0)
+        for key2 in range(row + 1):
+            weighted: int = t.mul(probs[key2], v[key2 * kvwidth + kbase + j])
+            mix = t.add(mix, weighted)
+        out.append(mix)
+
+
+def _add(t: _Tape, a: list[int], b: list[int]) -> list[int]:
+    out: list[int] = []
+    for i in range(len(a)):
+        out.append(t.add(a[i], b[i]))
+    return out
+
+
+def _layer(t: _Tape, m: TransformerModel, x: list[int], offsets: list[int], layer: int) -> list[int]:
+    d: ModelDims = m.config.dims
+    base: int = m.layer_slot(layer, 0)
+    width: int = d.d_model
+    qwidth: int = d.n_heads * d.head_dim
+    kvwidth: int = d.n_kv_heads * d.head_dim
+    n1: list[int] = _norm(t, x, offsets[base + L_IN_NORM], width, m.config.norm_eps)
+    q0: list[int] = _linear(t, n1, offsets[base + L_Q], width, qwidth)
+    k0: list[int] = _linear(t, n1, offsets[base + L_K], width, kvwidth)
+    v: list[int] = _linear(t, n1, offsets[base + L_V], width, kvwidth)
+    q: list[int] = _rotate(t, q0, d.n_heads, d.head_dim, m.config.rope_theta)
+    k: list[int] = _rotate(t, k0, d.n_kv_heads, d.head_dim, m.config.rope_theta)
+    attention: list[int] = []
+    for row in range(len(x) // width):
+        for head in range(d.n_heads):
+            _attention_head(t, q, k, v, d, row, head, attention)
+    projected: list[int] = _linear(t, attention, offsets[base + L_O], qwidth, width)
+    h: list[int] = _add(t, x, projected)
+    n2: list[int] = _norm(t, h, offsets[base + L_POST_NORM], width, m.config.norm_eps)
+    gate: list[int] = _linear(t, n2, offsets[base + L_GATE], width, d.ffn_dim)
+    up: list[int] = _linear(t, n2, offsets[base + L_UP], width, d.ffn_dim)
+    gated: list[int] = []
+    for i in range(len(gate)):
+        activated: int = t.silu(gate[i])
+        gated.append(t.mul(activated, up[i]))
+    down: list[int] = _linear(t, gated, offsets[base + L_DOWN], d.ffn_dim, width)
+    return _add(t, h, down)
+
+
+def _read_weights(t: _Tape, m: TransformerModel, offsets: list[int]) -> None:
+    for w in m.weights:
+        offsets.append(len(t.value))
+        values: list[float] = to_list_f(w)
+        for value in values:
+            t.input(value)
+    offsets.append(len(t.value))
+
+
+def _forward(t: _Tape, m: TransformerModel, offsets: list[int], tokens: list[int]) -> list[int]:
+    width: int = m.config.dims.d_model
+    x: list[int] = []
+    for token in tokens:
+        for col in range(width):
+            x.append(offsets[W_EMBED] + token * width + col)
+    for layer in range(m.config.dims.n_layers):
+        x = _layer(t, m, x, offsets, layer)
+    normalized: list[int] = _norm(t, x, offsets[W_FINAL_NORM], width, m.config.norm_eps)
+    return _linear(t, normalized, offsets[W_LM_HEAD], width, m.config.dims.vocab_size)
+
+
+def _reverse(t: _Tape, logits: list[int], grad_logits: list[float], result: DecoderGradient) -> None:
+    adj: list[float] = []
+    for i in range(len(t.value)):
+        adj.append(0.0)
+    for j in range(len(logits)):
+        adj[logits[j]] = grad_logits[j]
+        result.logits.append(t.value[logits[j]])
+    position: int = len(t.value) - 1
+    stop: int = result.offsets[len(result.offsets) - 1]
+    while position >= stop:
+        a: int = t.left[position]
+        b: int = t.right[position]
+        if a >= 0:
+            adj[a] = adj[a] + adj[position] * t.dleft[position]
+        if b >= 0:
+            adj[b] = adj[b] + adj[position] * t.dright[position]
+        position = position - 1
+    for k in range(stop):
+        result.weights.append(adj[k])
+
+
+def _weight_size(m: TransformerModel) -> int:
+    total: int = 0
+    for tensor in m.weights:
+        elements: int = 1
+        for dim in tensor.shape:
+            elements = elements * dim
+        total = total + elements
+    return total
+
+
+def decoder_vjp(m: TransformerModel, tokens: list[int], grad_logits: list[float]) -> DecoderGradient:
+    """Compute a full decoder VJP on a small fixture; parameters are borrowed.
+
+    The math is f64 even for f32 weights, so it differentiates the continuous
+    reference operations rather than intermediate rounding. Result offsets
+    give a [start, end) interval per weight slot, plus a final sentinel.
+    """
+    m._check()
+    n_tokens: int = len(tokens)
+    vocab: int = m.config.dims.vocab_size
+    if n_tokens < 1 or n_tokens > MAX_VJP_TOKENS or n_tokens > m.config.dims.max_context:
+        raise TensorError("INVALID_INPUT", "gradient.context", "reference derivative token limit exceeded")
+    if len(grad_logits) != n_tokens * vocab:
+        raise TensorError("INVALID_INPUT", "gradient.shape", "logit cotangent has the wrong length")
+    for token in tokens:
+        if token < 0 or token >= vocab:
+            raise TensorError("INVALID_INPUT", "token.range", "token id outside the vocabulary")
+    if _weight_size(m) > MAX_VJP_WEIGHTS:
+        raise TensorError("OVERFLOW", "gradient.weights", "reference derivative weight limit exceeded")
+    t: _Tape = _Tape()
+    result: DecoderGradient = DecoderGradient()
+    _read_weights(t, m, result.offsets)
+    logits: list[int] = _forward(t, m, result.offsets, tokens)
+    _reverse(t, logits, grad_logits, result)
+    return result

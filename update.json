@@ -1,0 +1,12 @@
+{
+  "name": "tigr_transformer",
+  "description": "Tigr CPU decoder, bounded KV inference, and full scalar reference gradients for small fixtures.",
+  "summary": "Llama-style FP32/FP64 decoder with incremental KV attention and a bounded f64 reverse-mode reference.",
+  "domain": "math-data",
+  "use_when": "Run a supported decoder on the CPU or verify tiny decoder gradients against finite differences.",
+  "keywords": ["transformer", "decoder", "attention", "kv-cache", "autograd"],
+  "imports": ["transformer"],
+  "latest": "",
+  "versions": {},
+  "verified_targets": []
+}

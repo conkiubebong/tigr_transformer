@@ -4,14 +4,18 @@
 # Unit expectations are hand-derived (see the comments); the full-model expectations
 # come from tests/make_fixtures.ps1, an independent .NET double reference.
 import math
+import sys
+import sys
 from tensor import TensorError, TensorDesc, tensor_empty, from_list_f, to_list_f
-from tensor import live_tensor_count, live_buffer_count
+from tensor import live_tensor_count, live_buffer_count, tensor_snapshot
 from compute import CpuReferenceBackend
 from tigr_modelio import ModelManifest, Limits, SafetensorsIndex, parse, load_tensor
 from tigr_modelio import parse_manifest_json, read_file_bounded
 from transformer import ModelConfig, make_config, config_from_manifest, exp_f, sin_f, cos_f, silu_f
 from transformer import shape1, shape2, linear, rmsnorm, rope, attention, gated_mlp, embed, softmax_list
 from transformer import TransformerModel, load_model, weight_count, W_EMBED, W_GLOBAL, L_IN_NORM, L_Q, L_K, L_V
+from transformer import KVCache, greedy_token, sample_token
+from transformer import DecoderGradient, decoder_vjp
 
 passed: list[int] = [0]
 failed: list[int] = [0]
@@ -382,6 +386,111 @@ def tokens4() -> list[int]:
     return out
 
 
+def _cache_error(model: TransformerModel, cache: KVCache, token: int, code: str) -> bool:
+    try:
+        unexpected: TensorDesc = model.decode(cache, token)
+        unexpected.close()
+        return False
+    except TensorError as error:
+        return error.detail == code
+
+
+def test_cache(model: TransformerModel, full: list[float], full_greedy: int) -> None:
+    base_t: int = live_tensor_count()
+    base_b: int = live_buffer_count()
+    cache: KVCache = model.open_cache(4)
+    toks: list[int] = [3, 0, 7]
+    prefix: TensorDesc = model.prefill(cache, toks)
+    prefix_values: list[float] = to_list_f(prefix)
+    prefix.close()
+    expected_prefix: list[float] = full[:48]
+    all_near("cached prefill vs full prefix", prefix_values, expected_prefix, F32_TOL)
+    check("cache prefix length", cache.length == 3)
+    check("invalid token rejected", _cache_error(model, cache, 16, "token.range"))
+    check("invalid token leaves position unchanged", cache.length == 3)
+    next_logits: TensorDesc = model.decode(cache, 3)
+    next_values: list[float] = to_list_f(next_logits)
+    expected_next: list[float] = full[48:64]
+    all_near("cached decode vs full offset", next_values, expected_next, F32_TOL)
+    check("greedy cached vs full", greedy_token(next_logits) == full_greedy)
+    next_logits.close()
+    check("reject full cache", _cache_error(model, cache, 0, "cache.context"))
+    cache.cancel()
+    cache.close()
+    check("reject cancelled cache", _cache_error(model, cache, 0, "cache.closed"))
+    check("cache releases tensors", live_tensor_count() == base_t)
+    check("cache releases buffers", live_buffer_count() == base_b)
+
+
+def test_cache_identity(model: TransformerModel, config: ModelConfig, manifest: ModelManifest,
+                        data: list[int]) -> None:
+    second: TransformerModel = load_model(config, manifest, data, "test.model.second")
+    cache: KVCache = second.open_cache(4)
+    base_t: int = live_tensor_count()
+    base_b: int = live_buffer_count()
+    check("reject cache from different loaded revision", _cache_error(model, cache, 0, "cache.model"))
+    check("foreign cache retains position", cache.length == 0)
+    check("foreign cache creates no tensors", live_tensor_count() == base_t)
+    check("foreign cache creates no buffers", live_buffer_count() == base_b)
+    cache.close()
+    second.close()
+
+
+def test_sampler() -> None:
+    values: list[float] = [-4.0, 2.0, 2.0, 2.0]
+    logits: TensorDesc = f64_tensor(2, 2, values)
+    check("greedy tie prefers smallest token", greedy_token(logits) == 0)
+    check("sample first half", sample_token(logits, 1.0, 0.49) == 0)
+    check("sample second half", sample_token(logits, 1.0, 0.50) == 1)
+    logits.close()
+
+
+def _decoder_loss(model: TransformerModel, tokens: list[int], cotangent: list[float]) -> float:
+    logits: TensorDesc = model.forward(tokens)
+    values: list[float] = to_list_f(logits)
+    logits.close()
+    loss: float = 0.0
+    for i in range(len(values)):
+        loss = loss + values[i] * cotangent[i]
+    return loss
+
+
+def _decoder_fd(model: TransformerModel, tokens: list[int], g: list[float], slot: int, index: int) -> float:
+    weight: TensorDesc = tensor_snapshot(model.weights[slot])
+    values: list[float] = to_list_f(weight)
+    original: float = values[index]
+    step: float = 0.002
+    values[index] = original + step
+    from_list_f(weight, values)
+    upper: float = _decoder_loss(model, tokens, g)
+    values[index] = original - step
+    from_list_f(weight, values)
+    lower: float = _decoder_loss(model, tokens, g)
+    values[index] = original
+    from_list_f(weight, values)
+    return (upper - lower) / (2.0 * step)
+
+
+def test_decoder_grad(model: TransformerModel, forward_prefix: list[float]) -> None:
+    tokens: list[int] = [3, 0, 7]
+    g: list[float] = []
+    for i in range(len(forward_prefix)):
+        g.append(float(i % 7 - 3) / 13.0)
+    gradient: DecoderGradient = decoder_vjp(model, tokens, g)
+    all_near("f64 tape forward vs native operations", gradient.logits, forward_prefix, F32_TOL)
+    check("decoder gradient records all 21 parameters", len(gradient.offsets) == 22)
+    check("embedding row absent from prompt has zero gradient", gradient.weights[8] == 0.0)
+    values: list[float] = []
+    oracle: list[float] = []
+    for slot in range(len(model.weights)):
+        k: int = 0
+        if slot == W_EMBED:
+            k = 24
+        values.append(gradient.weights[gradient.offsets[slot] + k])
+        oracle.append(_decoder_fd(model, tokens, g, slot, k))
+    all_near("full decoder VJP vs finite differences across every weight slot", values, oracle, 0.00012)
+
+
 def test_model() -> None:
     base_t: int = live_tensor_count()
     base_b: int = live_buffer_count()
@@ -402,9 +511,12 @@ def test_model() -> None:
     got_n1: list[float] = to_list_f(n1)
     want_n1: list[float] = expected(edata, eidx, "l0_norm")
     d_n1: float = all_near("layer0 rmsnorm vs reference", got_n1, want_n1, F32_TOL)
-    q0: TensorDesc = linear(model.backend, n1, model.weights[W_GLOBAL + L_Q])
-    k0: TensorDesc = linear(model.backend, n1, model.weights[W_GLOBAL + L_K])
-    v0: TensorDesc = linear(model.backend, n1, model.weights[W_GLOBAL + L_V])
+    qw: TensorDesc = tensor_snapshot(model.weights[W_GLOBAL + L_Q])
+    kw: TensorDesc = tensor_snapshot(model.weights[W_GLOBAL + L_K])
+    vw: TensorDesc = tensor_snapshot(model.weights[W_GLOBAL + L_V])
+    q0: TensorDesc = linear(model.backend, n1, qw)
+    k0: TensorDesc = linear(model.backend, n1, kw)
+    v0: TensorDesc = linear(model.backend, n1, vw)
     q: TensorDesc = rope(model.backend, q0, 2, 4, c.rope_theta, 0)
     k: TensorDesc = rope(model.backend, k0, 1, 4, c.rope_theta, 0)
     a: TensorDesc = attention(model.backend, q, k, v0, 2, 1, 4)
@@ -415,7 +527,8 @@ def test_model() -> None:
     got_l0: list[float] = to_list_f(l0)
     want_l0: list[float] = expected(edata, eidx, "l0_out")
     d_l0: float = all_near("layer0 output vs reference", got_l0, want_l0, F32_TOL)
-    for tt in [n1, q0, k0, v0, q, k, a, l0, x]:
+    temps: list[TensorDesc] = [n1, q0, k0, v0, q, k, a, l0, x]
+    for tt in temps:
         tt.close()
     # Full forward to logits.
     lg: TensorDesc = model.forward(toks)
@@ -434,6 +547,9 @@ def test_model() -> None:
         prefix.append(got[i])
     all_near("causal: logits of a prefix are unchanged", got3, prefix, 0.0)
     lg3.close()
+    test_cache(model, got, greedy_token(lg))
+    test_cache_identity(model, c, m, data)
+    test_decoder_grad(model, prefix)
     lg.close()
     bad: list[int] = [3, 16]
     forward_err("token id out of range", model, bad, "INVALID_INPUT", "token.range")
@@ -467,10 +583,11 @@ def main() -> None:
     test_rope(be)
     test_attention(be)
     test_mlp(be)
+    test_sampler()
     test_model()
     print("transformer tests: passed", passed[0], "failed", failed[0])
     if failed[0] > 0:
-        raise SystemExit(1)
+        sys.exit(1)
 
 
 main()

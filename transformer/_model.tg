@@ -1,8 +1,7 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 """Decoder model: weight loading through tigr_modelio and the forward pass to logits.
 
-Forward only. There is no backward pass, no gradient and no KV cache here:
-gradients wait for tigr_nn autograd (F06) and the KV cache is task I02.
+The uncached forward and cached decoder paths share the same CPU kernels.
 
 Weights use the HF Llama tensor names, in [out, in] (nn.Linear) layout:
   model.embed_tokens.weight                      [V, D]
@@ -22,11 +21,13 @@ Layer i: h = x + o_proj(attn(rope(q_proj(n)), rope(k_proj(n)), v_proj(n))) with
 n = rmsnorm(x); x' = h + down(silu(gate(m)) * up(m)) with m = rmsnorm(h).
 Logits = lm_head(rmsnorm(x_L))."""
 
-from tensor import TensorError, TensorDesc
+from tensor import TensorError, TensorDesc, tensor_snapshot, tensor_empty, copy_tensor, dtype_bytes, to_list_f
 from compute import CpuReferenceBackend
 from tigr_modelio import ModelManifest, SafetensorsIndex, check_loadable, verify_weights, load_tensor
 from ._config import ModelConfig, ModelDims, validate_config, copy_config
 from ._ops import linear, add_t, rmsnorm, rope, attention, gated_mlp, embed
+from ._ops import _attention_rows, row_view, shape2
+from ._smath import exp_f
 
 # Weight slots: three global tensors, then 9 per layer.
 W_EMBED: int = 0
@@ -43,6 +44,113 @@ L_POST_NORM: int = 5
 L_GATE: int = 6
 L_UP: int = 7
 L_DOWN: int = 8
+MAX_CACHE_BYTES: int = 67108864
+
+
+class KVCache:
+    """Single-stream cache bound to one loaded model. Call close() or cancel()."""
+
+    _model_id: str
+    capacity: int
+    length: int
+    closed: bool
+    _entries: list[TensorDesc]
+
+    def __init__(self, model_id: str, capacity: int) -> None:
+        self._model_id = model_id
+        self.capacity = capacity
+        self.length = 0
+        self.closed = False
+        self._entries = []
+
+    def close(self) -> None:
+        """Release all K/V backing tensors. Idempotent."""
+        if self.closed:
+            return
+        for entry in self._entries:
+            entry.close()
+        self.closed = True
+        self.length = 0
+
+    def cancel(self) -> None:
+        """Abandon this stream between synchronous calls and free its backing tensors."""
+        self.close()
+
+
+def _allocate_entries(cache: KVCache, dtype: str, width: int, layers: int) -> None:
+    shape: list[int] = shape2(cache.capacity, width)
+    for i in range(layers * 2):
+        entry: TensorDesc = tensor_empty(dtype, shape, "transformer.cache")
+        cache._entries.append(entry)
+
+
+def _append_rows(source: TensorDesc, destination: TensorDesc, start: int) -> None:
+    width: int = source.shape[1]
+    for i in range(source.shape[0]):
+        src: TensorDesc = row_view(source, i, 0, width)
+        dst: TensorDesc = row_view(destination, start + i, 0, width, True)
+        copy_tensor(src, dst)
+        dst.close()
+        src.close()
+
+
+def greedy_token(logits: TensorDesc) -> int:
+    """Select the largest logit from the final row, breaking ties by smallest ID."""
+    values: list[float] = _last_logits(logits)
+    return _best_token(values)
+
+
+def _last_logits(logits: TensorDesc) -> list[float]:
+    if len(logits.shape) != 2 or logits.shape[0] < 1 or logits.shape[1] < 1:
+        raise TensorError("INVALID_INPUT", "logits.shape", "expected nonempty [T, V] logits")
+    width: int = logits.shape[1]
+    row: TensorDesc = row_view(logits, logits.shape[0] - 1, 0, width)
+    values: list[float] = to_list_f(row)
+    row.close()
+    _check_finite_logits(values)
+    return values
+
+
+def _check_finite_logits(values: list[float]) -> None:
+    limit: float = 1.7976931348623157e308
+    for value in values:
+        if value != value or value > limit or value < -limit:
+            raise TensorError("INVALID_INPUT", "logits.finite", "logits must be finite")
+
+
+def _best_token(values: list[float]) -> int:
+    best: int = 0
+    for i in range(1, len(values)):
+        if values[i] > values[best]:
+            best = i
+    return best
+
+
+def sample_token(logits: TensorDesc, temperature: float, draw: float) -> int:
+    """Sample the final row by weighted quantile for a caller's seeded draw in [0, 1)."""
+    if temperature != temperature or temperature <= 0.0 or temperature > 1.0e308:
+        raise TensorError("INVALID_INPUT", "sample.temperature", "temperature must be finite and positive")
+    if draw != draw or draw < 0.0 or draw >= 1.0:
+        raise TensorError("INVALID_INPUT", "sample.draw", "draw must be in [0, 1)")
+    values: list[float] = _last_logits(logits)
+    return _sample_quantile(values, temperature, draw)
+
+
+def _sample_quantile(values: list[float], temperature: float, draw: float) -> int:
+    pivot: float = values[_best_token(values)]
+    weights: list[float] = []
+    total: float = 0.0
+    for value in values:
+        p: float = exp_f((value - pivot) / temperature)
+        weights.append(p)
+        total = total + p
+    accum: float = 0.0
+    target: float = total * draw
+    for i in range(len(weights)):
+        accum = accum + weights[i]
+        if accum > target:
+            return i
+    return _best_token(values)
 
 
 def weight_name(slot: int) -> str:
@@ -121,6 +229,21 @@ def _same_ints(a: list[int], b: list[int]) -> bool:
     return True
 
 
+def _check_weight(c: ModelConfig, idx: SafetensorsIndex, slot: int) -> str:
+    name: str = weight_name(slot)
+    i: int = idx.find(name)
+    if i < 0:
+        raise TensorError("INVALID_INPUT", "weights.missing", "a required weight tensor is missing")
+    want: list[int] = weight_shape(c, slot)
+    got: list[int] = idx.shape_of(i)
+    if not _same_ints(want, got):
+        raise TensorError("INVALID_INPUT", "weights.shape", "a weight tensor has the wrong shape")
+    dt: str = idx.dtypes[i]
+    if dt != "f32" and dt != "f64":
+        raise TensorError("UNSUPPORTED", "weights.dtype", "weights must be f32 or f64")
+    return dt
+
+
 def check_weights_index(c: ModelConfig, idx: SafetensorsIndex) -> None:
     """Check that the file holds exactly the config's tensors, with the expected
     shapes and one float dtype, before anything is allocated.
@@ -131,17 +254,7 @@ def check_weights_index(c: ModelConfig, idx: SafetensorsIndex) -> None:
     n: int = weight_count(c)
     dtype0: str = ""
     for s in range(n):
-        name: str = weight_name(s)
-        i: int = idx.find(name)
-        if i < 0:
-            raise TensorError("INVALID_INPUT", "weights.missing", "a required weight tensor is missing")
-        want: list[int] = weight_shape(c, s)
-        got: list[int] = idx.shape_of(i)
-        if not _same_ints(want, got):
-            raise TensorError("INVALID_INPUT", "weights.shape", "a weight tensor has the wrong shape")
-        dt: str = idx.dtypes[i]
-        if dt != "f32" and dt != "f64":
-            raise TensorError("UNSUPPORTED", "weights.dtype", "weights must be f32 or f64")
+        dt: str = _check_weight(c, idx, s)
         if s == 0:
             dtype0 = dt
         elif dt != dtype0:
@@ -177,6 +290,90 @@ class TransformerModel:
         """Return the weight slot of part L_* in layer."""
         return W_GLOBAL + layer * W_PER_LAYER + part
 
+    def _linear(self, x: TensorDesc, slot: int) -> TensorDesc:
+        w: TensorDesc = tensor_snapshot(self.weights[slot])
+        return linear(self.backend, x, w)
+
+    def open_cache(self, capacity: int) -> KVCache:
+        """Allocate an empty K/V cache with an explicit token and byte bound."""
+        self._check()
+        d: ModelDims = self.config.dims
+        if capacity < 1 or capacity > d.max_context:
+            raise TensorError("INVALID_INPUT", "cache.capacity", "cache capacity exceeds model context")
+        dtype: str = self.weights[W_EMBED].dtype
+        width: int = self.config.kv_width()
+        if 2 * d.n_layers * capacity * width * dtype_bytes(dtype) > MAX_CACHE_BYTES:
+            raise TensorError("OVERFLOW", "cache.bytes", "cache exceeds its backing byte limit")
+        cache: KVCache = KVCache(self.weights[W_EMBED].tensor_id, capacity)
+        try:
+            _allocate_entries(cache, dtype, width, d.n_layers)
+        except TensorError as error:
+            cache.close()
+            raise error
+        return cache
+
+    def _cached_attention(self, layer: int, n: TensorDesc, cache: KVCache) -> TensorDesc:
+        c: ModelConfig = self.config
+        b: int = self.layer_slot(layer, 0)
+        q0: TensorDesc = self._linear(n, b + L_Q)
+        k0: TensorDesc = self._linear(n, b + L_K)
+        v: TensorDesc = self._linear(n, b + L_V)
+        q: TensorDesc = rope(self.backend, q0, c.dims.n_heads, c.dims.head_dim, c.rope_theta, cache.length)
+        k: TensorDesc = rope(self.backend, k0, c.dims.n_kv_heads, c.dims.head_dim, c.rope_theta, cache.length)
+        cached_k: TensorDesc = tensor_snapshot(cache._entries[2 * layer])
+        cached_v: TensorDesc = tensor_snapshot(cache._entries[2 * layer + 1])
+        _append_rows(k, cached_k, cache.length)
+        _append_rows(v, cached_v, cache.length)
+        q0.close()
+        k0.close()
+        k.close()
+        v.close()
+        a: TensorDesc = _attention_rows(self.backend, q, cached_k, cached_v, c.dims.n_heads,
+                                        c.dims.n_kv_heads, c.dims.head_dim, cache.length)
+        q.close()
+        o: TensorDesc = self._linear(a, b + L_O)
+        a.close()
+        return o
+
+    def _cached_layer(self, layer: int, x: TensorDesc, cache: KVCache) -> TensorDesc:
+        b: int = self.layer_slot(layer, 0)
+        n1: TensorDesc = rmsnorm(x, self.weights[b + L_IN_NORM], self.config.norm_eps)
+        ao: TensorDesc = self._cached_attention(layer, n1, cache)
+        n1.close()
+        out: TensorDesc = self._layer_tail(b, x, ao)
+        ao.close()
+        return out
+
+    def _cached_forward(self, cache: KVCache, tokens: list[int]) -> TensorDesc:
+        x: TensorDesc = self.embed_tokens(tokens)
+        for layer in range(self.config.dims.n_layers):
+            nx: TensorDesc = self._cached_layer(layer, x, cache)
+            x.close()
+            x = nx
+        logits: TensorDesc = self.head(x)
+        x.close()
+        cache.length = cache.length + len(tokens)
+        return logits
+
+    def _check_cache(self, cache: KVCache, count: int) -> None:
+        self._check()
+        if cache.closed:
+            raise TensorError("RESOURCE_CLOSED", "cache.closed", "cache is closed")
+        if cache._model_id != self.weights[W_EMBED].tensor_id:
+            raise TensorError("INVALID_INPUT", "cache.model", "cache belongs to a different model")
+        if count < 1 or count > cache.capacity - cache.length:
+            raise TensorError("INVALID_INPUT", "cache.context", "tokens exceed available cache context")
+
+    def prefill(self, cache: KVCache, tokens: list[int]) -> TensorDesc:
+        """Append a prompt chunk with a causal mask and return its owned logits [T, V]."""
+        self._check_cache(cache, len(tokens))
+        return self._cached_forward(cache, tokens)
+
+    def decode(self, cache: KVCache, token: int) -> TensorDesc:
+        """Append one token and return its owned logits [1, V]."""
+        tokens: list[int] = [token]
+        return self.prefill(cache, tokens)
+
     def embed_tokens(self, tokens: list[int]) -> TensorDesc:
         """Return the embeddings [T, D] of tokens (T <= max_context)."""
         self._check()
@@ -188,13 +385,13 @@ class TransformerModel:
         """Return o_proj(attention(rope(q), rope(k), v)) for the normed input n: [T, D]."""
         c: ModelConfig = self.config
         b: int = W_GLOBAL + layer * W_PER_LAYER
-        q0: TensorDesc = linear(self.backend, n, self.weights[b + L_Q])
-        k0: TensorDesc = linear(self.backend, n, self.weights[b + L_K])
-        v: TensorDesc = linear(self.backend, n, self.weights[b + L_V])
+        q0: TensorDesc = self._linear(n, b + L_Q)
+        k0: TensorDesc = self._linear(n, b + L_K)
+        v: TensorDesc = self._linear(n, b + L_V)
         q: TensorDesc = rope(self.backend, q0, c.dims.n_heads, c.dims.head_dim, c.rope_theta, 0)
         k: TensorDesc = rope(self.backend, k0, c.dims.n_kv_heads, c.dims.head_dim, c.rope_theta, 0)
         a: TensorDesc = attention(self.backend, q, k, v, c.dims.n_heads, c.dims.n_kv_heads, c.dims.head_dim)
-        o: TensorDesc = linear(self.backend, a, self.weights[b + L_O])
+        o: TensorDesc = self._linear(a, b + L_O)
         q0.close()
         k0.close()
         v.close()
@@ -212,13 +409,19 @@ class TransformerModel:
         eps: float = self.config.norm_eps
         n1: TensorDesc = rmsnorm(x, self.weights[b + L_IN_NORM], eps)
         ao: TensorDesc = self.attention_block(layer, n1)
-        h: TensorDesc = add_t(self.backend, x, ao)
-        n2: TensorDesc = rmsnorm(h, self.weights[b + L_POST_NORM], eps)
-        mo: TensorDesc = gated_mlp(self.backend, n2, self.weights[b + L_GATE], self.weights[b + L_UP],
-                                   self.weights[b + L_DOWN])
-        out: TensorDesc = add_t(self.backend, h, mo)
         n1.close()
+        out: TensorDesc = self._layer_tail(b, x, ao)
         ao.close()
+        return out
+
+    def _layer_tail(self, b: int, x: TensorDesc, ao: TensorDesc) -> TensorDesc:
+        h: TensorDesc = add_t(self.backend, x, ao)
+        n2: TensorDesc = rmsnorm(h, self.weights[b + L_POST_NORM], self.config.norm_eps)
+        wg: TensorDesc = tensor_snapshot(self.weights[b + L_GATE])
+        wu: TensorDesc = tensor_snapshot(self.weights[b + L_UP])
+        wd: TensorDesc = tensor_snapshot(self.weights[b + L_DOWN])
+        mo: TensorDesc = gated_mlp(self.backend, n2, wg, wu, wd)
+        out: TensorDesc = add_t(self.backend, h, mo)
         h.close()
         n2.close()
         mo.close()
@@ -228,7 +431,7 @@ class TransformerModel:
         """Return logits [T, V] = lm_head(rmsnorm(x, model.norm))."""
         self._check()
         fn: TensorDesc = rmsnorm(x, self.weights[W_FINAL_NORM], self.config.norm_eps)
-        logits: TensorDesc = linear(self.backend, fn, self.weights[W_LM_HEAD])
+        logits: TensorDesc = self._linear(fn, W_LM_HEAD)
         fn.close()
         return logits
 
@@ -269,6 +472,10 @@ def load_model(c: ModelConfig, m: ModelManifest, data: list[int], owner_id: str)
     check_loadable(m)
     idx: SafetensorsIndex = verify_weights(m, data)
     check_weights_index(c, idx)
+    return _load_weights(c, data, idx, owner_id)
+
+
+def _load_weights(c: ModelConfig, data: list[int], idx: SafetensorsIndex, owner_id: str) -> TransformerModel:
     own: ModelConfig = copy_config(c)
     model: TransformerModel = TransformerModel(own)
     for s in range(weight_count(c)):
