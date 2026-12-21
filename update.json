@@ -4,9 +4,33 @@
   "summary": "Llama-style FP32/FP64 decoder with incremental KV attention and a bounded f64 reverse-mode reference.",
   "domain": "math-data",
   "use_when": "Run a supported decoder on the CPU or verify tiny decoder gradients against finite differences.",
-  "keywords": ["transformer", "decoder", "attention", "kv-cache", "autograd"],
-  "imports": ["transformer"],
-  "latest": "",
-  "versions": {},
-  "verified_targets": []
+  "keywords": [
+    "transformer",
+    "decoder",
+    "attention",
+    "kv-cache",
+    "autograd"
+  ],
+  "imports": [
+    "transformer"
+  ],
+  "latest": "v0.1.0",
+  "versions": {
+    "v0.1.0": {
+      "url": "https://github.com/conkiubebong/tigr_transformer/releases/download/v0.1.0/tigr_transformer-v0.1.0.zip",
+      "sha256": "aeaf569c7c54a08805c9fb0f78be0e88db0bf6767967156700f788f3c893b1e4",
+      "date": "2026-12-21",
+      "dependencies": {
+        "tigr_tensor": "v0.1.0",
+        "tigr_compute": "v0.1.0",
+        "tigr_modelio": "v0.1.0"
+      },
+      "toolchain": "DaoMai 0.2.36",
+      "baseline_commit": "25f8ee7bbb3b99c1ba3a3ab3ac9a382df28f484c"
+    }
+  },
+  "verified_targets": [
+    "windows-x64",
+    "linux-x64"
+  ]
 }
